@@ -54,6 +54,7 @@ pub struct Inputs<'a> {
 }
 
 /// A caller-owned RGB picture: `width` x `height` rows of red, green and blue bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SensorImage {
     pub width: u32,
     pub height: u32,

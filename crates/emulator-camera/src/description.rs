@@ -18,7 +18,7 @@ use std::{
 };
 
 /// The emulator request a camera description describes. The FujiMod fields
-/// (`boot`, `snapshot`) are the caller's to act on.
+/// (`boot`, `snapshot`) and the session's `patch` are the caller's to act on.
 pub fn request(camera: &CameraDescription, base: &Path) -> Result<Request, String> {
     let path = |text: &str| -> PathBuf { resolve(base, text) };
     if camera.body.trim().is_empty() {
@@ -107,7 +107,33 @@ pub fn request(camera: &CameraDescription, base: &Path) -> Result<Request, Strin
         settings: camera.settings.clone(),
         clock_seconds_2000: camera.date.as_deref().map(clock_seconds).transpose()?,
         scene: camera.scene.as_deref().map(path),
+        sensor_image: camera
+            .sensor_image
+            .as_ref()
+            .map(|image| sensor_image(image, base))
+            .transpose()?,
         kept: Default::default(),
+    })
+}
+
+/// A description's sensor picture, read from its file.
+pub fn sensor_image(
+    image: &schema::SensorImage,
+    base: &Path,
+) -> Result<fujimod_emulator_boot::xpp::SensorImage, String> {
+    let (width, height, rgb) = crate::picture::read(&resolve(base, &image.path))?;
+    Ok(fujimod_emulator_boot::xpp::SensorImage {
+        width,
+        height,
+        rgb,
+        light: match image.light {
+            None | Some(schema::SensorImageLight::Rendered) => {
+                fujimod_emulator_boot::xpp::SensorImageLight::Rendered
+            }
+            Some(schema::SensorImageLight::CameraRaw) => {
+                fujimod_emulator_boot::xpp::SensorImageLight::CameraRaw
+            }
+        },
     })
 }
 
@@ -271,6 +297,67 @@ mod tests {
             request(&none, base).unwrap().firmware,
             FirmwareChoice::Empty
         );
+    }
+
+    #[test]
+    fn a_sensor_picture_is_read_from_the_documents_directory() {
+        let directory = std::env::temp_dir().join(format!(
+            "fujimod-sensor-picture-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("scene.ppm"),
+            b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06",
+        )
+        .unwrap();
+        let camera = |image: serde_json::Value| -> CameraDescription {
+            serde_json::from_value(serde_json::json!({"body": "xt20", "sensor_image": image}))
+                .unwrap()
+        };
+        let rendered = request(
+            &camera(serde_json::json!({"path": "scene.ppm"})),
+            &directory,
+        )
+        .unwrap()
+        .sensor_image
+        .unwrap();
+        assert_eq!((rendered.width, rendered.height), (2, 1));
+        assert_eq!(rendered.rgb, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            rendered.light,
+            fujimod_emulator_boot::xpp::SensorImageLight::Rendered
+        );
+        let raw = camera(serde_json::json!({"path": "scene.ppm", "light": "camera-raw"}));
+        assert_eq!(
+            request(&raw, &directory)
+                .unwrap()
+                .sensor_image
+                .unwrap()
+                .light,
+            fujimod_emulator_boot::xpp::SensorImageLight::CameraRaw
+        );
+        let missing = request(&camera(serde_json::json!({"path": "none.png"})), &directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(missing.err().unwrap().contains("none.png"));
+        assert!(
+            serde_json::from_value::<CameraDescription>(serde_json::json!({
+                "body": "xt20", "sensor_image": {"path": "a.png", "light": "bright"}
+            }))
+            .is_err()
+        );
+        // No picture, no sensor image; a patch is the caller's to apply.
+        let plain: CameraDescription =
+            serde_json::from_value(serde_json::json!({"body": "xt20", "patch": "ui.patch.toml"}))
+                .unwrap();
+        assert!(
+            request(&plain, Path::new("/requests"))
+                .unwrap()
+                .sensor_image
+                .is_none()
+        );
+        assert_eq!(plain.patch.as_deref(), Some("ui.patch.toml"));
     }
 
     #[test]

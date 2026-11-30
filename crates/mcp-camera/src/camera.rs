@@ -2,7 +2,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use fujimod_camera::{
-    CameraDescription, Library, Request as CameraOpenRequest, Stage, StateDir, open as open_camera,
+    CameraDescription, Library, Request as CameraOpenRequest, StateDir, open as open_camera,
     open_unbooted,
 };
 use fujimod_catalog_remote::Facts;
@@ -32,6 +32,9 @@ impl From<OpenParams> for OpenRequest {
 
 impl OpenRequest {
     fn camera_request(&self) -> Result<CameraOpenRequest, String> {
+        if self.camera.patch.is_some() {
+            return Err(PATCH_REFUSAL.into());
+        }
         CameraOpenRequest::from_description(&self.camera, &self.base)
             .map_err(|error| error.to_string())
     }
@@ -43,6 +46,10 @@ impl OpenRequest {
             .map(|path| fujimod_emulator_camera::description::resolve(&self.base, path))
     }
 }
+
+/// Why `camera_open` refuses a description's `patch`.
+const PATCH_REFUSAL: &str = "patch is applied while a session runs, by the fujimod-emulator command \
+     and the desktop window; camera_open does not apply it";
 
 pub struct Camera {
     session: Session,
@@ -122,11 +129,10 @@ impl Camera {
                 camera_request.camera.policy = policy;
                 let mut opened = open_unbooted(&library, &state, camera_request)
                     .map_err(|error| error.to_string())?;
-                snapshot.restore(&mut opened.camera.camera.session)?;
-                opened.camera.stage = match boot::status(&opened.camera.camera.session) {
-                    Ok(report) if report.status == "rec" => Stage::Rec,
-                    _ => Stage::FirmwareLoaded,
-                };
+                opened
+                    .camera
+                    .restore_snapshot(snapshot)
+                    .map_err(|error| error.to_string())?;
                 opened
             }
             None => {
@@ -663,6 +669,15 @@ mod tests {
             built.camera_request().unwrap().camera.cache,
             fujimod_camera::BootCache::Bypass
         );
+    }
+
+    #[test]
+    fn camera_open_refuses_a_patch_it_does_not_apply() {
+        let error = request(json!({"body": "x70", "patch": "ui.patch.toml"}))
+            .camera_request()
+            .err()
+            .unwrap();
+        assert!(error.contains("patch"), "{error}");
     }
 
     #[test]

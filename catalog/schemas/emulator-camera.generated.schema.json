@@ -196,6 +196,46 @@
       ],
       "type": "string"
     },
+    "SensorImage": {
+      "additionalProperties": false,
+      "description": "A picture the sensor sees.",
+      "properties": {
+        "light": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SensorImageLight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The light the picture carries. Omitted, `rendered`."
+        },
+        "path": {
+          "description": "Host path of a PNG or binary PPM (P6) picture, at most 2048 pixels a\nside. The sensor model scales it to its raster.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "SensorImageLight": {
+      "description": "The light a sensor picture's channels carry.",
+      "oneOf": [
+        {
+          "const": "rendered",
+          "description": "Display-referred sRGB, at the light of the run's declared scene.",
+          "type": "string"
+        },
+        {
+          "const": "camera-raw",
+          "description": "The camera's own linear light per site, relative to the declared\nscene's camera-space radiance.",
+          "type": "string"
+        }
+      ]
+    },
     "StorageCard": {
       "additionalProperties": false,
       "description": "A card in one of the body's storage slots.",
@@ -407,6 +447,13 @@
       },
       "type": "array"
     },
+    "patch": {
+      "description": "Host path of a firmware patch schedule (TOML, as `--patch` takes) the\nsession applies at its guest times while the camera runs.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "run_to_rec": {
       "description": "Run to REC before returning. Omitted, true; false returns before the\nfirst instruction with the power-on holds applied.",
       "type": [
@@ -442,6 +489,17 @@
         }
       ],
       "description": "The card in the second SD slot, on a body that has one."
+    },
+    "sensor_image": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SensorImage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A picture the sensor sees in place of its declared scene, on a body\nwhose sensor model takes one (X-Processor Pro)."
     },
     "settings": {
       "additionalProperties": {

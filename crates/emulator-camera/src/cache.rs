@@ -363,6 +363,16 @@ fn identity(request: &Request, plan: &Plan) -> Result<String, OpenError> {
         })?;
         part(&Sha256::digest(&bytes));
     }
+    if let Some(image) = &request.sensor_image {
+        part(b"sensor-image");
+        part(&image.width.to_le_bytes());
+        part(&image.height.to_le_bytes());
+        part(match image.light {
+            fujimod_emulator_boot::xpp::SensorImageLight::Rendered => b"rendered",
+            fujimod_emulator_boot::xpp::SensorImageLight::CameraRaw => b"camera-raw",
+        });
+        part(&Sha256::digest(&image.rgb));
+    }
     for (slot, card) in [
         ("sd_card", Some(request.cards.first())),
         ("sd_card_2", request.cards.sd_card_2.clone()),

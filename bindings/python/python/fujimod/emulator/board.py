@@ -426,6 +426,8 @@ class Board:
         cfexpress_card: Mapping[str, object] | None = None,
         date: str | None = None,
         scene: str | PathLike[str] | None = None,
+        sensor_image: Mapping[str, object] | None = None,
+        patch: str | PathLike[str] | None = None,
         engine: Literal["unicorn", "hypervisor"] | None = None,
         execution_policy: ExecutionPolicy | None = None,
         boot: Literal["stock", "sd-card", "autostart"] | None = None,
@@ -462,8 +464,11 @@ class Board:
         that declares no REC readiness facts, the board is returned before its
         first instruction with the boot controls held: run it and call
         `release_holds` to finish the boot. `snapshot` restores a checkpoint
-        file instead of booting. Relative paths resolve from the current
-        directory.
+        file instead of booting. `sensor_image` (`{"path": ..., "light":
+        "rendered" | "camera-raw"}`) is a PNG or binary PPM picture an
+        X-Processor Pro sensor sees. `patch` is applied while a session runs,
+        by the command line and the desktop window; this method refuses it.
+        Relative paths resolve from the current directory.
         """
         request: dict[str, object] = {"body": cls._identifier(body, "body")}
         if firmware is not None:
@@ -490,9 +495,27 @@ class Board:
             ("nand_image", nand_image),
             ("application_plan", application_plan),
             ("snapshot", snapshot),
+            ("patch", patch),
         ):
             if path is not None:
                 request[name] = cls._input_path(path, name)
+        if sensor_image is not None:
+            if (
+                not isinstance(sensor_image, Mapping)
+                or "path" not in sensor_image
+                or not set(sensor_image) <= {"path", "light"}
+            ):
+                raise TypeError("sensor_image must map path and optionally light")
+            picture: dict[str, object] = {
+                "path": cls._input_path(
+                    cast("str | PathLike[str]", sensor_image["path"]), "sensor_image"
+                )
+            }
+            if "light" in sensor_image:
+                if type(sensor_image["light"]) is not str:
+                    raise TypeError("sensor_image light must be a string")
+                picture["light"] = sensor_image["light"]
+            request["sensor_image"] = picture
         for name, text in (
             ("date", date),
             ("engine", engine),

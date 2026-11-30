@@ -1029,6 +1029,25 @@ pub struct Request {
     pub clock_seconds_2000: Option<u32>,
     /// A scene document the sensor sees, in place of the run's.
     pub scene: Option<std::path::PathBuf>,
+    /// A picture the X-Processor Pro sensor sees in place of its declared
+    /// scene; the assembled board carries it, so a snapshot restores only into
+    /// a board opened with the same picture.
+    pub sensor_image: Option<xpp::SensorImage>,
+}
+
+/// Apply a scene document to an application-profile board's devices, such as
+/// the X-Processor Pro statistics engine's `{"light": N}`. A restored snapshot
+/// brings back its own device state, so a caller restoring one applies the
+/// scene again afterwards.
+pub fn apply_application_scene(
+    session: &mut Session,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let scene = host::read_scene(path)?;
+    session
+        .board
+        .set_scene(&scene)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Open any configuration `open` supports from a host's files.
@@ -1044,9 +1063,13 @@ pub fn open_request(
             resolved.reference.soc.id
         ));
     }
-    if request.scene.is_some() && path == StartupPath::Application {
-        return Err("an application-profile start takes no scene document yet".into());
+    if request.sensor_image.is_some() && path != StartupPath::Application {
+        return Err("a sensor picture needs an X-Processor Pro application-profile body".into());
     }
+    let application_scene = match path {
+        StartupPath::Application => request.scene.clone(),
+        _ => None,
+    };
     // EXR II cards are formatted after the board opens; other starts build
     // their loader card from the files.
     if (request.sd_card_transfer_ticks.is_some()
@@ -1130,10 +1153,14 @@ pub fn open_request(
                 card_files: card.files,
                 second_card,
                 camera_settings: request.camera_settings,
+                sensor_image: request.sensor_image,
             })
         }
     };
     let mut camera = open(resolved, inputs)?;
+    if let Some(scene) = &application_scene {
+        apply_application_scene(&mut camera.session, scene)?;
+    }
     if let Some(card) = card_after_open {
         media::insert(&mut camera.session, &card)?;
     }

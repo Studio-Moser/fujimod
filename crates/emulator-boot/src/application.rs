@@ -1,5 +1,4 @@
 //! Application-profile startup plans with caller-selected firmware and media.
-use crate::host::Memory;
 use crate::{graph::ProcessorStart, xpp};
 use fujimod_catalog_configuration::{RunEngine, RunInputs};
 use fujimod_catalog_controls::facts::ConfigurationLocation;
@@ -33,6 +32,10 @@ pub struct Startup {
     pub second_card: Option<crate::media::CardInsert>,
     /// Settings to place in the plan's NOR journal before boot (XP4); empty places nothing.
     pub camera_settings: BTreeMap<String, String>,
+    /// A caller's picture the X-Processor Pro sensor sees in place of its
+    /// declared uniform scene: live view develops it through the film, and
+    /// the scene statistics and stills read it.
+    pub sensor_image: Option<crate::xpp::SensorImage>,
 }
 
 /// Application startup facts. File references are relative to the plan's directory.
@@ -286,62 +289,102 @@ impl KeyWire {
     }
 }
 
-/// The configuration block the firmware running on a board has loaded.
+/// The configuration block the firmware running in a session has loaded.
 struct LoadedConfiguration<'a> {
-    board: &'a Board,
+    session: &'a Session,
     base: u64,
 }
 
 impl<'a> LoadedConfiguration<'a> {
-    fn new(board: &'a Board, location: ConfigurationLocation) -> Result<Self, String> {
+    fn new(session: &'a Session, location: ConfigurationLocation) -> Result<Self, String> {
         let base = match location {
             ConfigurationLocation::Direct { address } => address,
             ConfigurationLocation::Pointer { address } => {
                 let mut word = [0; 4];
-                board.read(address, &mut word)?;
+                session.board.inspect_physical(address, &mut word)?;
                 u64::from(u32::from_le_bytes(word))
             }
         };
         if base == 0 {
             return Err("the firmware has not loaded its configuration yet".into());
         }
-        Ok(Self { board, base })
+        Ok(Self { session, base })
     }
 }
 
 impl Calibration for LoadedConfiguration<'_> {
     fn bytes(&self, offset: u32, length: usize) -> Option<Vec<u8>> {
         let mut bytes = vec![0; length];
-        self.board
-            .read(self.base.checked_add(u64::from(offset))?, &mut bytes)
+        self.session
+            .board
+            .inspect_physical(self.base.checked_add(u64::from(offset))?, &mut bytes)
             .ok()?;
         Some(bytes)
+    }
+}
+
+/// Drive a GPIO input pin of an application-profile session.
+pub fn gpio_input(session: &mut Session, port: u8, pin: u8, high: bool) -> Result<(), String> {
+    fujimod_emulator_xpp::board::gpio_input(session, port, pin, high)
+}
+
+/// Present a sample on an ADC channel of an application-profile session.
+pub fn adc_input(session: &mut Session, channel: u8, sample: u16) -> Result<(), String> {
+    use fujimod_emulator_devices::capability::AnalogInputs;
+    let node = session
+        .node("xp4-adc")
+        .or_else(|_| session.node("adc"))
+        .map_err(|_| "XP4 ADC inputs are not wired")?;
+    session
+        .board
+        .edit_capability::<dyn AnalogInputs, _>(node, |adc| {
+            adc.set_sample(usize::from(channel), sample)
+        })
+}
+
+/// Queue `edges` quadrature edges on the command dial wired to a
+/// countdown-timer channel.
+pub fn turn_dial(session: &mut Session, channel: u8, edges: i32) -> Result<(), String> {
+    fujimod_emulator_xp4_board::shared::turn_countdown_dial(session, usize::from(channel), edges)
+}
+
+/// Present a key pressed or released in an application-profile session. ADC
+/// bands whose bounds live in the firmware's configuration are read from the
+/// block the firmware has loaded.
+pub fn key_input(session: &mut Session, wire: &KeyWire, pressed: bool) -> Result<(), String> {
+    match wire {
+        KeyWire::Digital(key) => gpio_input(session, key.port, key.pin, key.active == pressed),
+        KeyWire::Analog(key) => {
+            let (down, up) = {
+                let calibration = key
+                    .calibration
+                    .map(|location| LoadedConfiguration::new(session, location))
+                    .transpose()?;
+                fujimod_emulator_controls::adc_levels(
+                    key,
+                    calibration.as_ref().map(|c| c as &dyn Calibration),
+                )?
+            };
+            adc_input(session, key.channel, if pressed { down } else { up })
+        }
+        // One firmware step is one edge, as the X-T3 discovery inputs declare.
+        KeyWire::Dial(step) if pressed => {
+            turn_dial(session, step.channel, i32::from(step.direction))
+        }
+        KeyWire::Dial(_) => Ok(()),
     }
 }
 
 impl Board {
     pub fn gpio_input(&mut self, port: u8, pin: u8, high: bool) -> Result<(), String> {
         match self {
-            Self::Shared(session) => {
-                fujimod_emulator_xpp::board::gpio_input(session, port, pin, high)
-            }
+            Self::Shared(session) => gpio_input(session, port, pin, high),
         }
     }
 
     pub fn adc_input(&mut self, channel: u8, sample: u16) -> Result<(), String> {
         match self {
-            Self::Shared(session) => {
-                use fujimod_emulator_devices::capability::AnalogInputs;
-                let node = session
-                    .node("xp4-adc")
-                    .or_else(|_| session.node("adc"))
-                    .map_err(|_| "XP4 ADC inputs are not wired")?;
-                session
-                    .board
-                    .edit_capability::<dyn AnalogInputs, _>(node, |adc| {
-                        adc.set_sample(usize::from(channel), sample)
-                    })
-            }
+            Self::Shared(session) => adc_input(session, channel, sample),
         }
     }
 
@@ -349,35 +392,14 @@ impl Board {
     /// countdown-timer channel.
     pub fn turn_dial(&mut self, channel: u8, edges: i32) -> Result<(), String> {
         match self {
-            Self::Shared(session) => fujimod_emulator_xp4_board::shared::turn_countdown_dial(
-                session,
-                usize::from(channel),
-                edges,
-            ),
+            Self::Shared(session) => turn_dial(session, channel, edges),
         }
     }
 
-    /// Present a key pressed or released. ADC bands whose bounds live in the
-    /// firmware's configuration are read from the block the firmware has loaded.
+    /// Present a key pressed or released.
     pub fn key_input(&mut self, wire: &KeyWire, pressed: bool) -> Result<(), String> {
-        match wire {
-            KeyWire::Digital(key) => self.gpio_input(key.port, key.pin, key.active == pressed),
-            KeyWire::Analog(key) => {
-                let calibration = key
-                    .calibration
-                    .map(|location| LoadedConfiguration::new(self, location))
-                    .transpose()?;
-                let (down, up) = fujimod_emulator_controls::adc_levels(
-                    key,
-                    calibration.as_ref().map(|c| c as &dyn Calibration),
-                )?;
-                self.adc_input(key.channel, if pressed { down } else { up })
-            }
-            // One firmware step is one edge, as the X-T3 discovery inputs declare.
-            KeyWire::Dial(step) if pressed => {
-                self.turn_dial(step.channel, i32::from(step.direction))
-            }
-            KeyWire::Dial(_) => Ok(()),
+        match self {
+            Self::Shared(session) => key_input(session, wire, pressed),
         }
     }
 
@@ -538,6 +560,9 @@ fn named(
 }
 
 pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Started, String> {
+    if startup.sensor_image.is_some() && resolved.reference.soc.id != "xpp" {
+        return Err("a sensor picture needs an X-Processor Pro body".into());
+    }
     let update = startup.update.read(crate::firmware_file::MAX_BYTES)?;
     let identity = resolved
         .reference
@@ -706,7 +731,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                     starts: &starts,
                     sub_cpu_registers: &sub_cpu_registers,
                     assets: &assets,
-                    sensor_image: None,
+                    sensor_image: startup.sensor_image.as_ref(),
                 },
             )?;
             assets.insert(

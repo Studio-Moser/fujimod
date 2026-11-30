@@ -54,6 +54,12 @@ impl Board {
         let document: fujimod_camera::CameraDescription =
             fujimod_catalog_configuration::parse_json(camera, "camera")
                 .map_err(PyValueError::new_err)?;
+        if document.patch.is_some() {
+            return Err(PyValueError::new_err(
+                "patch is applied while a session runs, by the fujimod-emulator command and the \
+                 desktop window; open_camera does not apply it",
+            ));
+        }
         let base = std::env::current_dir().map_err(|failure| error(failure.to_string()))?;
         let mut request = fujimod_camera::Request::from_description(&document, &base)
             .map_err(|failure| PyValueError::new_err(failure.to_string()))?;
@@ -92,7 +98,9 @@ impl Board {
             }
             .map_err(|failure| error(failure.to_string()))?;
             if let Some(snapshot) = snapshot {
-                snapshot.restore(opened.session_mut()).map_err(error)?;
+                opened
+                    .restore_snapshot(snapshot)
+                    .map_err(|failure| error(failure.to_string()))?;
             }
             return Ok(Self::from_emulator(opened));
         }
@@ -102,7 +110,10 @@ impl Board {
         }
         .map_err(|failure| error(failure.to_string()))?;
         if let Some(snapshot) = snapshot {
-            snapshot.restore(opened.session_mut()).map_err(error)?;
+            opened
+                .camera
+                .restore_snapshot(snapshot)
+                .map_err(|failure| error(failure.to_string()))?;
         }
         Ok(Self::from_fujimod(opened))
     }

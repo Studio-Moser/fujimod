@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
 
 pub use autostart::stock_menus;
+/// A host path in a camera description, relative to the description's directory.
+pub use emulator::description::resolve as resolve_path;
 pub use emulator::{
     Action, ActionInput, Actions, BootCache, CameraDescription, Card, CardContents, CardFile,
     CardLayout, Cards, ExecutionPolicy, ExecutionPolicyName, FirmwareChoice, FirmwareInput, Flash,
@@ -241,6 +243,30 @@ pub fn open(library: &Library, state: &StateDir, request: Request) -> Result<Ope
         has_card_source: !matches!(card_source(&request), CardSource::None),
     };
     opened.check(library)?;
+    Ok(opened)
+}
+
+/// Boot the camera, or with a `snapshot` build the board without running it
+/// and restore the snapshot (see [`EmulatorOpened::restore_snapshot`]). The
+/// snapshot picks the run's execution policy and, unless the request names
+/// one, its CPU backend, since it restores only into a session built with them.
+pub fn open_or_restore(
+    library: &Library,
+    state: &StateDir,
+    mut request: Request,
+    snapshot: Option<&std::path::Path>,
+) -> Result<Opened, Error> {
+    let Some(path) = snapshot else {
+        return open(library, state, request);
+    };
+    let failed = |detail: String| Error::Open(OpenError::at(Stage::BootRom, detail));
+    let snapshot = emulator::SnapshotFile::read(path).map_err(failed)?;
+    if request.camera.cpu_backend.is_none() {
+        request.camera.cpu_backend = Some(snapshot.cpu_backend().map_err(failed)?);
+    }
+    request.camera.policy = snapshot.execution_policy().map_err(failed)?;
+    let mut opened = open_unbooted(library, state, request)?;
+    opened.camera.restore_snapshot(snapshot)?;
     Ok(opened)
 }
 

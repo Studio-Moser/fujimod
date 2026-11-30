@@ -68,6 +68,14 @@ pub struct CameraDescription {
     /// declared scene.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    /// A picture the sensor sees in place of its declared scene, on a body
+    /// whose sensor model takes one (X-Processor Pro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_image: Option<SensorImage>,
+    /// Host path of a firmware patch schedule (TOML, as `--patch` takes) the
+    /// session applies at its guest times while the camera runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
     /// Scheduler engine: `unicorn` or `hypervisor`. Omitted, the run's engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -118,6 +126,31 @@ pub struct CameraDescription {
     /// Host path of a checkpoint file to restore instead of booting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+}
+
+/// A picture the sensor sees.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SensorImage {
+    /// Host path of a PNG or binary PPM (P6) picture, at most 2048 pixels a
+    /// side. The sensor model scales it to its raster.
+    pub path: String,
+    /// The light the picture carries. Omitted, `rendered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<SensorImageLight>,
+}
+
+/// The light a sensor picture's channels carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SensorImageLight {
+    /// Display-referred sRGB, at the light of the run's declared scene.
+    Rendered,
+    /// The camera's own linear light per site, relative to the declared
+    /// scene's camera-space radiance.
+    CameraRaw,
 }
 
 /// A CPU execution policy.

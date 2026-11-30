@@ -38,6 +38,17 @@ pub trait Run {
     fn settle(&mut self) -> Result<(), String>;
     /// LCD images shown since the last call.
     fn frames(&mut self) -> Result<Vec<Frame>, String>;
+    /// Press (`release` false) or release a physical control. A host whose
+    /// board wires the control another way, such as firmware key names, routes
+    /// it there; by default the session's contact circuits take it.
+    fn contact_input(
+        &mut self,
+        id: &str,
+        stage: Option<&str>,
+        release: bool,
+    ) -> Result<(), String> {
+        self.session_mut().contact_input(id, stage, release)
+    }
     /// End the run and report it.
     fn finish(self) -> Result<Value, String>
     where
@@ -300,7 +311,7 @@ impl Viewer {
             self.event(event);
         }
         for control in std::mem::take(&mut self.pending_releases) {
-            run.session_mut().contact_input(&control, None, true)?;
+            run.contact_input(&control, None, true)?;
         }
         for (id, mut socket) in std::mem::take(&mut self.joining) {
             match socket.try_receive() {
@@ -333,7 +344,7 @@ impl Viewer {
             self.leave(&id);
         }
         for control in std::mem::take(&mut self.pending_releases) {
-            run.session_mut().contact_input(&control, None, true)?;
+            run.contact_input(&control, None, true)?;
         }
         self.publish_state(run.session());
         Ok(())
@@ -480,7 +491,7 @@ impl Viewer {
         let id = self.controllers[index].id.clone();
         Some(
             command_args(args)
-                .and_then(|args| self.command(run.session_mut(), &id, &action, args))
+                .and_then(|args| self.command(run, &id, &action, args))
                 .map(|value| Event::reply(serial, value))
                 .unwrap_or_else(|error| Event::error(Some(serial), error)),
         )
@@ -502,36 +513,35 @@ impl Viewer {
     /// holds it; a dial or switch takes the most recent position.
     fn command(
         &mut self,
-        session: &mut Session,
+        run: &mut dyn Run,
         controller: &str,
         action: &str,
         args: Value,
     ) -> Result<Value, String> {
+        if let "press" | "release" = action {
+            let id = string(&args, "id")?;
+            let holders = self.holds.entry(id.to_owned()).or_default();
+            if action == "press" {
+                let stage = args.get("stage").and_then(Value::as_str);
+                // A staged press (half, then full) always reaches the session.
+                if holders.is_empty() || stage.is_some() {
+                    run.contact_input(id, stage, false)?;
+                }
+                holders.insert(controller.to_owned());
+            } else {
+                holders.remove(controller);
+                if holders.is_empty() {
+                    self.holds.remove(id);
+                    run.contact_input(id, None, true)?;
+                }
+            }
+            return Ok(Value::Null);
+        }
+        let session = run.session_mut();
         match action {
             "boot" => {
                 let state = session.control_state()?;
                 serde_json::to_value(state.inputs).map_err(|error| error.to_string())
-            }
-            "press" => {
-                let id = string(&args, "id")?;
-                let stage = args.get("stage").and_then(Value::as_str);
-                let holders = self.holds.entry(id.to_owned()).or_default();
-                // A staged press (half, then full) always reaches the session.
-                if holders.is_empty() || stage.is_some() {
-                    session.contact_input(id, stage, false)?;
-                }
-                holders.insert(controller.to_owned());
-                Ok(Value::Null)
-            }
-            "release" => {
-                let id = string(&args, "id")?;
-                let holders = self.holds.entry(id.to_owned()).or_default();
-                holders.remove(controller);
-                if holders.is_empty() {
-                    self.holds.remove(id);
-                    session.contact_input(id, None, true)?;
-                }
-                Ok(Value::Null)
             }
             "set_position" => {
                 session.set_position(string(&args, "id")?, string(&args, "position")?)?;

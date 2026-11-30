@@ -18,6 +18,7 @@ pub mod description;
 mod flash;
 mod library;
 mod open;
+pub mod picture;
 mod state;
 
 pub use flash::{read as read_flash, write as write_flash};
@@ -78,6 +79,8 @@ pub use fujimod_catalog_run_inputs::RunFaceResultProfile;
 pub use fujimod_emulator_boot::Camera;
 /// A declared FAT geometry for a stock SD card.
 pub use fujimod_emulator_boot::CardLayout;
+/// A portable snapshot, read before the session that restores it is built.
+pub use fujimod_emulator_boot::SnapshotFile;
 /// The startup path of a firmware's processor, and whether it reads the boot ROM.
 pub use fujimod_emulator_boot::{BootRomUse, StartupPath};
 /// The CPU execution policy a request selects.

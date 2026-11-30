@@ -270,6 +270,8 @@ pub struct Request {
     pub clock_seconds_2000: Option<u32>,
     /// A scene document the sensor sees, in place of the run's.
     pub scene: Option<PathBuf>,
+    /// A picture an X-Processor Pro sensor sees in place of its declared scene.
+    pub sensor_image: Option<boot::xpp::SensorImage>,
     /// Internal flash and SD card kept from an earlier open, for a power-on.
     pub kept: KeptMedia,
 }
@@ -297,6 +299,7 @@ impl Request {
             settings: BTreeMap::new(),
             clock_seconds_2000: None,
             scene: None,
+            sensor_image: None,
             kept: KeptMedia::default(),
         }
     }
@@ -427,6 +430,25 @@ pub struct Opened {
 }
 
 impl Opened {
+    /// Restore a snapshot into a camera opened unbooted from the same inputs.
+    /// A snapshot brings back its own device state, so the request's scene is
+    /// applied again on an application-profile board, and the stage becomes
+    /// what the restored session shows.
+    pub fn restore_snapshot(&mut self, snapshot: boot::SnapshotFile) -> Result<(), OpenError> {
+        let failed = |detail: String| OpenError::at(Stage::BootRom, detail);
+        snapshot.restore(&mut self.camera.session).map_err(failed)?;
+        if let Some(scene) = &self.request.scene
+            && boot::startup_path(&self.resolved).map_err(failed)? == StartupPath::Application
+        {
+            boot::apply_application_scene(&mut self.camera.session, scene).map_err(failed)?;
+        }
+        self.stage = match boot::status(&self.camera.session) {
+            Ok(report) if report.status == "rec" => Stage::Rec,
+            _ => Stage::FirmwareLoaded,
+        };
+        Ok(())
+    }
+
     pub fn session(&self) -> &Session {
         &self.camera.session
     }
@@ -607,11 +629,6 @@ pub fn plan(library: &Library, request: &Request) -> Result<Plan, OpenError> {
     if request.clock_seconds_2000.is_some() && path != StartupPath::Exr2 {
         return Err(refuse(format!(
             "the {processor} camera clock is not modeled yet"
-        )));
-    }
-    if request.scene.is_some() && path == StartupPath::Application {
-        return Err(refuse(format!(
-            "the {processor} application start takes no scene document yet"
         )));
     }
     check_cards(library, &request.body, &request.cards, path, &processor)?;
@@ -948,6 +965,7 @@ pub(crate) fn construct(
             },
             clock_seconds_2000: request.clock_seconds_2000,
             scene: request.scene.clone(),
+            sensor_image: request.sensor_image.clone(),
         },
     )
     .map_err(refuse)?;
