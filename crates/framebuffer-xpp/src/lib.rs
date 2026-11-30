@@ -196,6 +196,10 @@ impl Capture {
         (self.width, self.height)
     }
 
+    /// The composed picture as red, green, blue, alpha bytes: the video
+    /// layer, then each OSD layer over it. OSD buffers hold premultiplied
+    /// blue, green, red, alpha words (the stock UI's red battery icon and red
+    /// shutter readout read blue taken as RGBA), so they are reordered here.
     #[allow(clippy::result_unit_err)]
     pub fn render(&self) -> Result<Vec<u8>, ()> {
         let (width, height) = self.extent();
@@ -205,9 +209,6 @@ impl Capture {
         }
         if let Some(video) = &self.video {
             raster::composite_snapshot(video, width, height, &mut rgba).map_err(|_| ())?;
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
         }
         for Layer {
             width: stride,
@@ -232,18 +233,21 @@ impl Capture {
     }
 }
 
+/// Blend premultiplied blue, green, red, alpha OSD pixels over red, green,
+/// blue, alpha output pixels.
 fn blend_osd(output: &mut [[u8; 4]], source: &[[u8; 4]]) {
     for (out, src) in output.iter_mut().zip(source) {
         if *src == [0; 4] {
             continue;
         }
-        if src[3] == 255 {
-            *out = *src;
+        let [blue, green, red, alpha] = *src;
+        if alpha == 255 {
+            *out = [red, green, blue, 255];
             continue;
         }
-        let keep = 255 - u32::from(src[3]);
-        for n in 0..3 {
-            let value = u32::from(src[n]) + (u32::from(out[n]) * keep + 127) / 255;
+        let keep = 255 - u32::from(alpha);
+        for (n, value) in [red, green, blue].into_iter().enumerate() {
+            let value = u32::from(value) + (u32::from(out[n]) * keep + 127) / 255;
             out[n] = value.min(255) as u8;
         }
     }
