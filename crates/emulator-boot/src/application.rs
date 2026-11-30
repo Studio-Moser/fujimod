@@ -334,7 +334,7 @@ impl Board {
                 use fujimod_emulator_devices::capability::AnalogInputs;
                 let node = session
                     .node("xp4-adc")
-                    .or_else(|_| session.node("xpp-adc"))
+                    .or_else(|_| session.node("adc"))
                     .map_err(|_| "XP4 ADC inputs are not wired")?;
                 session
                     .board
