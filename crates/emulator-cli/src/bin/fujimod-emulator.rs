@@ -1307,6 +1307,10 @@ fn run_application_window(mut options: Boot) -> Result<Outcome, String> {
     if let Some(snapshot) = options.snapshot.take() {
         snapshot.restore(&mut camera.session)?;
     }
+    // The run's policy, after the snapshot as in the other runners.
+    camera.session.board.set_execution_policy(
+        options.execution_policy(resolved.configuration.cpu_backend() == RunCpuBackend::Dynarmic),
+    )?;
     // After the snapshot, which brings back its own device state.
     if let Some(scene) = &options.scene {
         boot::apply_application_scene(&mut camera.session, scene)?;
