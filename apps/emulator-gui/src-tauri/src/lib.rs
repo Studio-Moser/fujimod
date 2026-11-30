@@ -508,23 +508,31 @@ fn serve_on_session_thread(
             };
             let resolved = &opened.resolved;
             let body = resolved.reference.body.id.clone();
-            let _ = report.send(Ok(LaunchedCamera {
+            let launched = LaunchedCamera {
                 id: thread_endpoint.clone(),
                 configuration: resolved.configuration.id.clone(),
                 model: body.to_uppercase(),
                 body,
                 firmware: resolved.reference.firmware.id.clone(),
                 endpoint: thread_endpoint,
-            }));
-            log_session(format!("session: camera opened cached={}", opened.cached));
+            };
+            let cached = opened.cached;
             let selection = opened.resolved.reference.clone();
-            fujimod_emulator_gui::Live::new(opened.into_camera(), selection)
+            // Patches due at the open apply now, so one that does not match
+            // the guest fails the launch instead of a session already reported.
+            let live = match fujimod_emulator_gui::Live::new(opened.into_camera(), selection)
                 .with_patches(patches)
-                .and_then(|live| {
-                    fujimod_emulator_gui::serve(live, room, &mut || {
-                        !thread_stop.load(Ordering::Acquire)
-                    })
-                })
+            {
+                Ok(live) => live,
+                Err(error) => {
+                    log_session(format!("session: {error}"));
+                    let _ = report.send(Err(error.clone()));
+                    return Err(error);
+                }
+            };
+            let _ = report.send(Ok(launched));
+            log_session(format!("session: camera opened cached={cached}"));
+            fujimod_emulator_gui::serve(live, room, &mut || !thread_stop.load(Ordering::Acquire))
                 .inspect_err(|error| log_session(format!("session: {error}")))
         })
         .map_err(|error| error.to_string())?;

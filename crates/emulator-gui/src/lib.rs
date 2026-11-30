@@ -59,6 +59,8 @@ pub struct Live {
     /// Firmware patches applied at their guest times, counted from the open.
     patches: fujimod_emulator_boot::patch::Schedule,
     start: u64,
+    /// The guest tick of the next patch, where a run stops so it lands on time.
+    next_patch: Option<u64>,
     /// Controls pressed through a firmware key wire, not a contact circuit.
     keyed: std::collections::BTreeSet<String>,
     /// Firmware key edges in guest-tick order: when, which control, pressed.
@@ -79,6 +81,7 @@ impl Live {
             read_at: std::time::Instant::now() - FRAME_INTERVAL,
             patches: Default::default(),
             start,
+            next_patch: None,
             keyed: Default::default(),
             edges: Default::default(),
             last_edge: Default::default(),
@@ -99,20 +102,19 @@ impl Live {
 
     fn patch(&mut self) -> Result<(), String> {
         let board = &self.camera.session.board;
-        self.patches
-            .advance(board, board.now(), self.start, self.camera.ticks_per_second)?;
+        self.next_patch =
+            self.patches
+                .advance(board, board.now(), self.start, self.camera.ticks_per_second)?;
         Ok(())
     }
 
-    /// Run the guest for up to `slice` ticks, stopping at a queued key edge,
-    /// then send the edges and apply the patches that are due.
+    /// Run the guest for up to `slice` ticks, stopping at a queued key edge
+    /// or the next patch, then send the edges and apply the patches that are due.
     fn run(&mut self, slice: u64) -> Result<(), String> {
         let session = &mut self.camera.session;
         let now = session.board.now();
-        let until = match self.edges.front() {
-            Some((at, ..)) if *at > now => (*at).min(now + slice.max(1)),
-            _ => now + slice.max(1),
-        };
+        let next_edge = self.edges.front().map(|(at, ..)| *at);
+        let until = run_until(now, slice, [next_edge, self.next_patch]);
         session.run_window(u64::MAX, self.camera.quantum, None, Some(until))?;
         self.apply_edges()?;
         self.patch()
@@ -170,6 +172,16 @@ fn schedule_key_edge(
     // Each control's edges are already in order; keep the queue sorted across controls.
     let index = edges.partition_point(|(tick, ..)| *tick <= at);
     edges.insert(index, (at, id.to_owned(), pressed));
+}
+
+/// The tick a run from `now` stops at: `slice` ticks on, or the earliest
+/// future stop (a key edge or a patch) before that.
+fn run_until(now: u64, slice: u64, stops: [Option<u64>; 2]) -> u64 {
+    stops
+        .into_iter()
+        .flatten()
+        .filter(|at| *at > now)
+        .fold(now + slice.max(1), u64::min)
 }
 
 impl Run for Live {
@@ -246,7 +258,7 @@ impl Run for Live {
 
 #[cfg(test)]
 mod tests {
-    use super::schedule_key_edge;
+    use super::{run_until, schedule_key_edge};
     use std::collections::{BTreeMap, VecDeque};
 
     #[test]
@@ -279,5 +291,18 @@ mod tests {
                 (400, "up", false),
             ]
         );
+    }
+
+    #[test]
+    fn a_run_stops_at_the_next_key_edge_or_patch() {
+        // A frame slice of 100 ticks from tick 1000.
+        assert_eq!(run_until(1000, 100, [None, None]), 1100);
+        // A patch due within the slice lands on its tick, before a later key edge.
+        assert_eq!(run_until(1000, 100, [Some(1080), Some(1005)]), 1005);
+        assert_eq!(run_until(1000, 100, [Some(1020), Some(1050)]), 1020);
+        // Stops past the slice, or already reached, leave the slice as it is.
+        assert_eq!(run_until(1000, 100, [Some(1000), Some(5000)]), 1100);
+        // A zero slice still advances one tick.
+        assert_eq!(run_until(1000, 0, [None, None]), 1001);
     }
 }
