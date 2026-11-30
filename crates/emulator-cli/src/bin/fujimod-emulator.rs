@@ -23,7 +23,8 @@ CAMERA is the camera description the MCP server's camera_open and Python's Board
 (catalog/schemas/emulator-camera.generated.schema.json): body (required, a catalog body such as\n\
 xh2s), firmware (a version such as 7.30, a firmware id, or none; the body's newest when omitted),\n\
 settings ({\"language\": \"en\", \"setup\": \"done\"}), sd_card, sd_card_2, cfexpress_card ({present,\n\
-write_protected, files | directory | image}), date, scene, engine, execution_policy, firmware_files\n\
+write_protected, files | directory | image}), date, scene, sensor_image ({path, light}), patch,\n\
+snapshot, engine, execution_policy, firmware_files\n\
 ({update, boot_rom}), application_plan, face_result_profile and overlays. The body record is the\n\
 hardware and the firmware record says how it starts; the firmware's run configuration, when it has\n\
 one, adds session defaults, and the body's processor decides the startup path. The firmware's\n\
@@ -40,10 +41,14 @@ Run flags: --seconds N (guest time), --wall-seconds N (host time), --instruction
 --status-every N (guest time), --output DIR, --screenshot PNG, --trace FILE [--trace-limit N],\n\
 --load-snapshot FILE, --save-snapshot FILE, --save-nor FILE (XP4), --save-card FILE, --quantum N,\n\
 --mod MANIFEST...,\n\
---patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic, and for XP5\n\
+--patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic, and for\n\
+X-Processor Pro --sensor-image PPM (a binary P6 picture the sensor sees in place of its declared\n\
+scene; snapshots then need the same picture) with --sensor-light rendered|camera-raw, and for XP5\n\
 --manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...], --dump ADDR:LEN[;...],\n\
 --hash ADDR:LEN[;...].\n\
---gui opens the desktop window connected to the session.\n\
+--gui opens the desktop window connected to the session; on application-profile bodies it also\n\
+takes --load-snapshot, --patch, --quantum, --sensor-image and --sensor-light. A camera's\n\
+snapshot, patch and sensor_image stand in for --load-snapshot, --patch and --sensor-image.\n\
 boot prints a JSON report; it exits 0 at REC (EXR II, XP5) or at the end of the run, 2 at a stopped\n\
 frontier.\n\n\
 open adds FujiMod to the camera: its boot is stock, sd-card (FujiMod from sd_card, or the\n\
@@ -51,7 +56,8 @@ current release card downloaded into FUJIMOD_STATE_DIR when it names no files) o
 card's loader installed into internal flash once and kept in the state directory). It restores a\n\
 saved boot for the same camera when the state directory holds one and saves each new boot unless\n\
 boot_cache is false, boots to REC and prints a JSON report of the body, firmware, boot, stage and\n\
-engine. --gui opens the desktop window on the opened session.\n";
+engine. A camera's snapshot is restored in place of the boot. --gui opens the desktop window on\n\
+the opened session and applies the camera's patch while it runs.\n";
 
 /// Where a JSON argument comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +149,8 @@ struct RunFlags {
     dump: Option<String>,
     hash: Option<String>,
     cpu_backend: Option<String>,
+    sensor_image: Option<String>,
+    sensor_light: Option<String>,
 }
 
 /// The arguments of one command.
@@ -160,7 +168,7 @@ enum Command {
 }
 
 /// Flags that take a value; `--gui` and `--discovery` are switches.
-const VALUED: [&str; 24] = [
+const VALUED: [&str; 26] = [
     "--camera",
     "--actions",
     "--seconds",
@@ -185,6 +193,8 @@ const VALUED: [&str; 24] = [
     "--dump",
     "--hash",
     "--cpu-backend",
+    "--sensor-image",
+    "--sensor-light",
 ];
 
 fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>, String> {
@@ -320,6 +330,11 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     run.dump = take("--dump");
     run.hash = take("--hash");
     run.cpu_backend = take("--cpu-backend");
+    run.sensor_image = take("--sensor-image");
+    run.sensor_light = take("--sensor-light");
+    if run.sensor_light.is_some() && run.sensor_image.is_none() {
+        return Err("--sensor-light needs --sensor-image".into());
+    }
     let arguments = Arguments {
         camera,
         actions,
@@ -348,6 +363,8 @@ struct Boot {
     settings: BTreeMap<String, String>,
     clock_seconds_2000: Option<u32>,
     scene: Option<PathBuf>,
+    /// The picture the sensor sees, from `--sensor-image` or the description.
+    sensor_image: Option<boot::xpp::SensorImage>,
     application_plan: Option<PathBuf>,
     library: Library,
     base: PathBuf,
@@ -559,12 +576,11 @@ fn resolve_boot(arguments: &Arguments) -> Result<Boot, String> {
         ("flash_image", camera.flash_image.is_some()),
         ("run_to_rec", camera.run_to_rec.is_some()),
         ("boot_cache", camera.boot_cache.is_some()),
-        ("snapshot", camera.snapshot.is_some()),
     ] {
         if set {
             return Err(format!(
                 "{field} opens a camera with `open`, the MCP server or Python; a boot run \
-                 starts at power-on (use --load-snapshot to restore a checkpoint)"
+                 starts at power-on"
             ));
         }
     }
@@ -606,12 +622,12 @@ fn resolve_boot(arguments: &Arguments) -> Result<Boot, String> {
         ));
     }
     let mut resolved = plan.resolved;
+    let mut run = arguments.run.clone();
+    description_session_files(camera, &base, &mut run)?;
     let snapshot = if plan.path == StartupPath::Xp5 {
         None
     } else {
-        arguments
-            .run
-            .load_snapshot
+        run.load_snapshot
             .as_deref()
             .map(std::path::Path::new)
             .map(boot::SnapshotFile::read)
@@ -622,6 +638,27 @@ fn resolve_boot(arguments: &Arguments) -> Result<Boot, String> {
     {
         resolved.override_cpu_backend(snapshot.cpu_backend()?)?;
     }
+    let sensor_image = match (request.sensor_image, &run.sensor_image) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "the camera's sensor_image and --sensor-image name the same input; give one".into(),
+            );
+        }
+        (Some(image), None) => Some(image),
+        (None, Some(path)) => {
+            let (width, height, rgb) = emulator::picture::read(std::path::Path::new(path))?;
+            Some(boot::xpp::SensorImage {
+                width,
+                height,
+                rgb,
+                light: match &run.sensor_light {
+                    None => boot::xpp::SensorImageLight::Rendered,
+                    Some(name) => boot::xpp::SensorImageLight::parse(name)?,
+                },
+            })
+        }
+        (None, None) => None,
+    };
     Ok(Boot {
         resolved,
         files: Files {
@@ -634,13 +671,47 @@ fn resolve_boot(arguments: &Arguments) -> Result<Boot, String> {
         settings: request.settings,
         clock_seconds_2000: request.clock_seconds_2000,
         scene: request.scene,
+        sensor_image,
         application_plan: request.application_plan,
         library,
         base,
-        run: arguments.run.clone(),
+        run,
         snapshot,
         gui: arguments.gui,
     })
+}
+
+/// Let a camera description's `snapshot` and `patch`, relative to its
+/// directory, stand in for `--load-snapshot` and `--patch`; naming one both
+/// ways is refused.
+fn description_session_files(
+    camera: &CameraDescription,
+    base: &std::path::Path,
+    run: &mut RunFlags,
+) -> Result<(), String> {
+    for (field, flag, value, slot) in [
+        (
+            "snapshot",
+            "--load-snapshot",
+            &camera.snapshot,
+            &mut run.load_snapshot,
+        ),
+        ("patch", "--patch", &camera.patch, &mut run.patch),
+    ] {
+        if let Some(text) = value {
+            if slot.is_some() {
+                return Err(format!(
+                    "the camera's {field} and {flag} name the same input; give one"
+                ));
+            }
+            *slot = Some(
+                emulator::description::resolve(base, text)
+                    .display()
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// What a finished run reports to the shell.
@@ -685,6 +756,7 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
             ("hash", run.hash.is_some()),
             ("save_nor", run.save_nor.is_some()),
             ("save_card", run.save_card.is_some()),
+            ("sensor_image", boot_options.sensor_image.is_some()),
         ],
     )?;
     boot_options.actions.refuse("EXR II", false, false)?;
@@ -881,6 +953,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
         &[
             ("save_nor", run_options.save_nor.is_some()),
             ("save_card", run_options.save_card.is_some()),
+            ("sensor_image", boot_options.sensor_image.is_some()),
         ],
     )?;
     boot_options.actions.refuse("XP5", true, false)?;
@@ -981,16 +1054,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     if !card.present || card.write_protected {
         return Err("an application-profile start always has a writable card".into());
     }
-    let request = boot::application::Startup {
-        update: options.files.update.clone(),
-        plan: options.application_plan.clone(),
-        card_image: card.image,
-        card_files: card.files,
-        second_card: options.cards.sd_card_2.as_ref().map(Boot::card),
-        camera_settings: options.settings.clone(),
-        discovery: run.discovery,
-        quantum: run.quantum,
-    };
+    let request = application_startup(&options, card);
     let instructions = run.instruction_limit;
     let duration = Boot::duration(run.seconds, "seconds")?;
     let output = options.path(&run.output);
@@ -1181,8 +1245,91 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     Ok(Outcome { success: true })
 }
 
+/// The application-profile startup a run's options ask for, with its card in slot 1.
+fn application_startup(options: &Boot, card: CardInsert) -> boot::application::Startup {
+    boot::application::Startup {
+        update: options.files.update.clone(),
+        plan: options.application_plan.clone(),
+        card_image: card.image,
+        card_files: card.files,
+        second_card: options.cards.sd_card_2.as_ref().map(Boot::card),
+        camera_settings: options.settings.clone(),
+        discovery: options.run.discovery,
+        quantum: options.run.quantum,
+        sensor_image: options.sensor_image.clone(),
+    }
+}
+
+/// Run an application-profile camera in the desktop window: from a snapshot
+/// and with patches when the run names them, the panel's buttons pressing the
+/// firmware keys the catalog names where the body has no contact circuits.
+fn run_application_window(mut options: Boot) -> Result<Outcome, String> {
+    let run = options.run.clone();
+    options.refuse_run(
+        "application-profile window",
+        &[
+            ("manifest", run.manifest.is_some()),
+            ("watch_pcs", run.watch_pcs.is_some()),
+            ("watch_writes", run.watch_writes.is_some()),
+            ("dump", run.dump.is_some()),
+            ("hash", run.hash.is_some()),
+            ("output", run.output.is_some()),
+            ("screenshot", run.screenshot.is_some()),
+            ("save_snapshot", run.save_snapshot.is_some()),
+            ("save_nor", run.save_nor.is_some()),
+            ("save_card", run.save_card.is_some()),
+            ("trace", run.trace.is_some()),
+            ("mod", !run.mods.is_empty()),
+            ("stub", !run.stubs.is_empty()),
+        ],
+    )?;
+    let actions = &options.actions;
+    if !(actions.keys.is_empty()
+        && actions.taps.is_empty()
+        && actions.positions.is_empty()
+        && actions.gpio.is_empty()
+        && actions.pokes.is_empty()
+        && actions.power.is_empty()
+        && actions.hdmi_at_ms.is_none())
+    {
+        return Err("the window takes its inputs from the panel; drop --actions".into());
+    }
+    let card = Boot::card(&options.cards.first());
+    if !card.present || card.write_protected {
+        return Err("an application-profile start always has a writable card".into());
+    }
+    let resolved = options.resolved.clone();
+    let patches = boot::patch::Schedule::from_path(options.path(&run.patch).as_deref(), &[])?;
+    let mut camera = boot::open(
+        resolved.clone(),
+        boot::StartupInputs::Application(application_startup(&options, card)),
+    )?;
+    if let Some(snapshot) = options.snapshot.take() {
+        snapshot.restore(&mut camera.session)?;
+    }
+    // After the snapshot, which brings back its own device state.
+    if let Some(scene) = &options.scene {
+        boot::apply_application_scene(&mut camera.session, scene)?;
+    }
+    let live = fujimod_emulator_gui::Live::new(camera, resolved.reference.clone())
+        .with_patches(patches)?;
+    let room = fujimod_emulator_gui::Room::loopback()?;
+    let mut desktop = fujimod_emulator_gui::launch::connect(&room.endpoint().url)?;
+    let report = fujimod_emulator_gui::serve(live, room, &mut || desktop.open())?;
+    desktop.wait()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(Outcome { success: true })
+}
+
 /// Open any camera from its files and run it live in the desktop window.
 fn run_window(mut options: Boot) -> Result<Outcome, String> {
+    options.refuse_run(
+        "this body's window",
+        &[("patch", options.run.patch.is_some())],
+    )?;
     let request = boot::Request {
         update: options.files.update.clone(),
         boot_rom: options.files.boot_rom.clone(),
@@ -1204,6 +1351,7 @@ fn run_window(mut options: Boot) -> Result<Outcome, String> {
         },
         clock_seconds_2000: options.clock_seconds_2000,
         scene: options.scene.clone(),
+        sensor_image: options.sensor_image.clone(),
     };
     let selection = options.resolved.reference.clone();
     let mut camera = boot::open_request(options.resolved.clone(), request)?;
@@ -1236,8 +1384,8 @@ fn run_open(arguments: Arguments) -> Result<Outcome, String> {
     let started = Instant::now();
     let (description, base): (CameraDescription, PathBuf) =
         arguments.camera.parse_json("--camera")?;
-    if description.snapshot.is_some() {
-        return Err("open boots a camera; restore a snapshot with boot --load-snapshot".into());
+    if description.patch.is_some() && !arguments.gui {
+        return Err("patch is applied while the camera runs; open it with --gui".into());
     }
     let mut request = camera::Request::from_description(&description, &base)
         .map_err(|error| error.to_string())?;
@@ -1247,6 +1395,14 @@ fn run_open(arguments: Arguments) -> Result<Outcome, String> {
         .as_deref()
         .map(str::parse)
         .transpose()?;
+    let patches = boot::patch::Schedule::from_path(
+        description
+            .patch
+            .as_deref()
+            .map(|path| emulator::description::resolve(&base, path))
+            .as_deref(),
+        &[],
+    )?;
     let library = match &request.camera.files {
         emulator::FirmwareInput::Files { .. } => Library::without_directory(),
         emulator::FirmwareInput::Library => Library::from_env(),
@@ -1254,7 +1410,12 @@ fn run_open(arguments: Arguments) -> Result<Outcome, String> {
     .map_err(|error| error.to_string())?;
     let state = StateDir::from_env();
     let preset = request.preset;
-    let opened = camera::open(&library, &state, request).map_err(|error| error.to_string())?;
+    let snapshot = description
+        .snapshot
+        .as_deref()
+        .map(|path| emulator::description::resolve(&base, path));
+    let opened = camera::open_or_restore(&library, &state, request, snapshot.as_deref())
+        .map_err(|error| error.to_string())?;
     let mut report = serde_json::json!({
         "body": description.body,
         "firmware": opened.firmware,
@@ -1266,17 +1427,16 @@ fn run_open(arguments: Arguments) -> Result<Outcome, String> {
         "stage": opened.stage.name(),
         "rec_unobserved": opened.rec_unobserved,
         "cached": opened.cached,
+        "snapshot": description.snapshot,
         "wall_seconds": started.elapsed().as_secs_f64(),
     });
     if arguments.gui {
         let selection = opened.resolved.reference.clone();
         let room = fujimod_emulator_gui::Room::loopback()?;
         let mut window = fujimod_emulator_gui::launch::connect(&room.endpoint().url)?;
-        let served = fujimod_emulator_gui::serve(
-            fujimod_emulator_gui::Live::new(opened.into_camera(), selection),
-            room,
-            &mut || window.open(),
-        )?;
+        let live = fujimod_emulator_gui::Live::new(opened.into_camera(), selection)
+            .with_patches(patches)?;
+        let served = fujimod_emulator_gui::serve(live, room, &mut || window.open())?;
         window.wait()?;
         report["window"] = served;
     }
@@ -1301,6 +1461,9 @@ fn run() -> Result<Outcome, String> {
 fn run_boot(arguments: &Arguments) -> Result<Outcome, String> {
     let boot = resolve_boot(arguments)?;
     let path = boot::startup_path(&boot.resolved)?;
+    if boot.gui && path == StartupPath::Application {
+        return run_application_window(boot);
+    }
     if boot.gui && path != StartupPath::Xp5 {
         return run_window(boot);
     }
@@ -1517,8 +1680,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cameras_snapshot_and_patch_stand_in_for_their_flags() {
+        let camera: CameraDescription = serde_json::from_value(serde_json::json!({
+            "body": "xt20", "snapshot": "rec.snap", "patch": "/abs/ui.patch.toml"
+        }))
+        .unwrap();
+        let base = std::path::Path::new("/setups");
+        let mut run = RunFlags::default();
+        description_session_files(&camera, base, &mut run).unwrap();
+        assert_eq!(run.load_snapshot.as_deref(), Some("/setups/rec.snap"));
+        assert_eq!(run.patch.as_deref(), Some("/abs/ui.patch.toml"));
+        let mut twice = RunFlags {
+            patch: Some("other.toml".into()),
+            ..RunFlags::default()
+        };
+        let error = description_session_files(&camera, base, &mut twice).unwrap_err();
+        assert!(error.contains("--patch"), "{error}");
+        // A camera without them leaves the flags alone.
+        let mut flags = RunFlags {
+            load_snapshot: Some("flag.snap".into()),
+            ..RunFlags::default()
+        };
+        let plain: CameraDescription =
+            serde_json::from_value(serde_json::json!({"body": "xt20"})).unwrap();
+        description_session_files(&plain, base, &mut flags).unwrap();
+        assert_eq!(flags.load_snapshot.as_deref(), Some("flag.snap"));
+    }
+
+    #[test]
     fn a_boot_refuses_the_open_only_camera_fields() {
-        for field in ["boot", "snapshot", "hold"] {
+        for field in ["boot", "hold"] {
             let text = format!(r#"{{"body": "x70", "{field}": "stock"}}"#);
             let error = resolve_boot(&Arguments {
                 camera: Source::Inline(text),
