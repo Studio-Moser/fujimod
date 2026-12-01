@@ -343,6 +343,22 @@ pub fn adc_input(session: &mut Session, channel: u8, sample: u16) -> Result<(), 
         })
 }
 
+/// The sample an ADC channel of an application-profile session reads now.
+fn adc_sample(session: &Session, channel: u8) -> Option<u16> {
+    use fujimod_emulator_devices::capability::AnalogInputs;
+    let node = session
+        .node("xp4-adc")
+        .or_else(|_| session.node("adc"))
+        .ok()?;
+    session
+        .board
+        .inspect_capability::<dyn AnalogInputs, _>(node, |adc| {
+            Ok(adc.samples().get(usize::from(channel)).copied())
+        })
+        .ok()
+        .flatten()
+}
+
 /// Queue `edges` quadrature edges on the command dial wired to a
 /// countdown-timer channel.
 pub fn turn_dial(session: &mut Session, channel: u8, edges: i32) -> Result<(), String> {
@@ -361,9 +377,10 @@ pub fn key_input(session: &mut Session, wire: &KeyWire, pressed: bool) -> Result
                     .calibration
                     .map(|location| LoadedConfiguration::new(session, location))
                     .transpose()?;
-                fujimod_emulator_controls::adc_levels(
+                fujimod_emulator_controls::adc_levels_from(
                     key,
                     calibration.as_ref().map(|c| c as &dyn Calibration),
+                    adc_sample(session, key.channel),
                 )?
             };
             adc_input(session, key.channel, if pressed { down } else { up })
