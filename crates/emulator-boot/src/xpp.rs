@@ -77,6 +77,11 @@ pub enum SensorImageLight {
     /// light ratio against the live-view film's declared `camera_raw_radiance`,
     /// so development applies the programmed white balance absolutely.
     CameraRaw,
+    /// Display-referred sRGB of a scene lit by daylight, such as an ordinary
+    /// photo. The live-view film's declared `daylight` conversion turns it
+    /// into the camera's own light ([`daylight_light`]), which then takes the
+    /// camera-raw path: the firmware's own white balance decides its color.
+    Daylight,
 }
 
 impl SensorImageLight {
@@ -85,9 +90,74 @@ impl SensorImageLight {
         match name {
             "rendered" => Ok(Self::Rendered),
             "camera-raw" => Ok(Self::CameraRaw),
+            "daylight" => Ok(Self::Daylight),
             other => Err(format!("unknown sensor picture light {other}")),
         }
     }
+}
+
+/// sRGB (D65) primaries to CIE XYZ (IEC 61966-2-1).
+const XYZ_FROM_SRGB: [[f64; 3]; 3] = [
+    [0.412_456_4, 0.357_576_1, 0.180_437_5],
+    [0.212_672_9, 0.715_152_2, 0.072_175_0],
+    [0.019_333_9, 0.119_192_0, 0.950_304_1],
+];
+
+/// A daylight photo as the camera's own light per site: each pixel's linear
+/// sRGB goes to CIE XYZ and through the declared color matrix to camera
+/// (R, G, B), scaled so a white surface's green sites read the declared
+/// `white` on the 16383 scale, and is coded back to sRGB bytes, the form a
+/// camera-raw picture takes. Light outside the camera's range clamps.
+pub fn daylight_light(
+    picture: &SensorImage,
+    daylight: &fujimod_catalog_run_inputs::hardware_inputs::DaylightPicture,
+) -> Result<SensorImage, String> {
+    let matrix: [[f64; 3]; 3] = std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            (0..3)
+                .map(|k| {
+                    f64::from(daylight.color_matrix[3 * row + k]) / 10_000.
+                        * XYZ_FROM_SRGB[k][column]
+                })
+                .sum()
+        })
+    });
+    let green: f64 = matrix[1].iter().sum();
+    if !(1..=16383).contains(&daylight.white) || green <= 0. {
+        return Err("a daylight conversion needs a white level and a green response".into());
+    }
+    let scale = f64::from(daylight.white) / 16383. / green;
+    let decode: [f64; 256] = std::array::from_fn(|byte| {
+        let s = byte as f64 / 255.;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let encode = |linear: f64| {
+        let l = linear.clamp(0., 1.);
+        let s = if l <= 0.003_130_8 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1. / 2.4) - 0.055
+        };
+        (s * 255.).round() as u8
+    };
+    let rgb = picture
+        .rgb
+        .chunks_exact(3)
+        .flat_map(|pixel| {
+            let l = [0, 1, 2].map(|c| decode[usize::from(pixel[c])]);
+            matrix.map(|row| encode((row[0] * l[0] + row[1] * l[1] + row[2] * l[2]) * scale))
+        })
+        .collect();
+    Ok(SensorImage {
+        width: picture.width,
+        height: picture.height,
+        rgb,
+        light: SensorImageLight::CameraRaw,
+    })
 }
 
 fn bits(bits: &RegisterIdleBits) -> Value {
@@ -1068,6 +1138,24 @@ fn nodes(
             ));
         }
         Ok(())
+    };
+    // A daylight photo becomes the camera's own light once, here; every node
+    // below then reads it as a camera-raw picture.
+    let daylight = match inputs.sensor_image {
+        Some(picture) if picture.light == SensorImageLight::Daylight => {
+            let conversion = reset
+                .live_view_image
+                .as_ref()
+                .and_then(|image| image.film.as_ref())
+                .and_then(|film| film.daylight.as_ref())
+                .ok_or("a daylight sensor picture needs a declared daylight conversion")?;
+            Some(daylight_light(picture, conversion)?)
+        }
+        _ => None,
+    };
+    let inputs = &Inputs {
+        sensor_image: daylight.as_ref().or(inputs.sensor_image),
+        ..*inputs
     };
     paired(maps.gpio.is_some(), reset.gpio_input.is_some(), "GPIO")?;
     paired(maps.adc.is_some(), reset.adc_input.is_some(), "ADC")?;
@@ -2428,6 +2516,63 @@ mod tests {
         assert_eq!(
             picture_test(&resolved, &reset, Some(&raw)).err().unwrap(),
             "a camera-raw radiance needs light in every channel"
+        );
+    }
+
+    #[test]
+    fn a_daylight_sensor_picture_takes_the_camera_raw_path_through_the_declared_matrix() {
+        assert_eq!(
+            SensorImageLight::parse("daylight"),
+            Ok(SensorImageLight::Daylight)
+        );
+        let resolved = ResolvedConfiguration::bundled("xt20-211").unwrap();
+        let reset = resolved.hardware_inputs().unwrap().clone();
+        let unit = reset.live_view_image.as_ref().unwrap().unit;
+        let developer = reset.still_development.as_ref().unwrap().developer;
+        // White, an 18 % grey and black.
+        let photo = SensorImage {
+            width: 3,
+            height: 1,
+            rgb: vec![255, 255, 255, 119, 119, 119, 0, 0, 0],
+            light: SensorImageLight::Daylight,
+        };
+        let conversion = reset
+            .live_view_image
+            .as_ref()
+            .unwrap()
+            .film
+            .as_ref()
+            .unwrap();
+        let camera = daylight_light(&photo, conversion.daylight.as_ref().unwrap()).unwrap();
+        assert_eq!(camera.light, SensorImageLight::CameraRaw);
+        // White's green reads the declared 9666 of 16383 (sRGB byte 202);
+        // red and blue take daylight's 0.436 and 0.620 of it.
+        assert_eq!(camera.rgb, [139, 202, 163, 62, 93, 73, 0, 0, 0]);
+        let nodes = picture_test(&resolved, &reset, Some(&photo)).unwrap();
+        let hex: String = camera
+            .rgb
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let film = &model_of(&nodes, unit)["live_view_image"]["film"];
+        assert_eq!(film["picture"]["rgb"], hex);
+        assert_eq!(film["linear_rgb"], json!([721, 764, 168]));
+        assert_eq!(
+            model_of(&nodes, developer)["work"]["white_balance"],
+            json!([604, 604, 604])
+        );
+        let mut reset = reset;
+        reset
+            .live_view_image
+            .as_mut()
+            .unwrap()
+            .film
+            .as_mut()
+            .unwrap()
+            .daylight = None;
+        assert_eq!(
+            picture_test(&resolved, &reset, Some(&photo)).err().unwrap(),
+            "a daylight sensor picture needs a declared daylight conversion"
         );
     }
 
