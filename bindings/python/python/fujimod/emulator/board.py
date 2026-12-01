@@ -475,8 +475,9 @@ class Board:
         first instruction with the boot controls held: run it and call
         `release_holds` to finish the boot. `snapshot` restores a checkpoint
         file instead of booting. `sensor_image` (`{"path": ..., "light":
-        "rendered" | "camera-raw"}`) is a PNG or binary PPM picture an
-        X-Processor Pro sensor sees. `patch` is applied while a session runs,
+        "rendered" | "camera-raw" | "daylight"}`) is a PNG or binary PPM
+        picture an X-Processor Pro sensor sees; `daylight` reads an ordinary
+        photo through the body's declared color matrix. `patch` is applied while a session runs,
         by the command line and the desktop window; this method refuses it.
         Relative paths resolve from the current directory.
         """

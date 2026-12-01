@@ -172,6 +172,9 @@ pub enum SensorImageLight {
     /// The camera's own linear light per site, relative to the declared
     /// scene's camera-space radiance.
     CameraRaw,
+    /// Display-referred sRGB of a scene lit by daylight, turned into the
+    /// camera's own light with the body's declared color matrix.
+    Daylight,
 }
 
 /// A CPU execution policy.

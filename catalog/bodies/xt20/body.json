@@ -294,6 +294,21 @@
               764,
               168
             ]
+          },
+          "daylight": {
+            "basis": "Declared approximation. color_matrix is the X-T20's D65 color matrix as LibRaw lists it (src/tables/colordata.cpp, one entry for the X-T2 and X-T20, the matrices Adobe's DNG converter uses), not measured on this camera. Through it a white surface lit by sRGB daylight reads 0.436:1:0.620 per site, near the 0.405:1:0.73 measured on the camera's neutral targets under daylight (2026-11-05), and on an emulated daylight grey card the firmware's AUTO white balance programs 698/302/499 (2.31:1:1.65), within 3% of the 2.29:1:1.61 that renders it neutral; the still develops it at R=G=B. white (0.59 of full scale) is chosen, not measured: with it the middle grey patches of an emulated still of a color chart develop within 0.1 stop of their own values under the firmware's defaults (PROVIA, AUTO white balance). The still read-out does not follow the firmware's exposure, so white stands for a correctly metered exposure.",
+            "color_matrix": [
+              11434,
+              -4948,
+              -1210,
+              -3746,
+              12042,
+              1903,
+              -666,
+              1479,
+              5235
+            ],
+            "white": 9666
           }
         }
       },
