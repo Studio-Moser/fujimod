@@ -269,11 +269,14 @@ pub enum KeyWire {
     Analog(fujimod_catalog_wiring::AnalogKey),
     /// One step of a command dial; a press turns it, a release does nothing.
     Dial(fujimod_catalog_wiring::DialStep),
+    /// A switch position read from several GPIO contacts together; a press
+    /// sets every contact, and a release leaves the switch where it is.
+    Contacts(fujimod_catalog_wiring::ContactPattern),
 }
 
 impl KeyWire {
-    /// The direct GPIO contact, single ADC band or command-dial step the catalog
-    /// declares for a key.
+    /// The direct GPIO contact, ADC band, contact pattern or command-dial step
+    /// the catalog declares for a key.
     pub fn resolve(
         selection: &fujimod_catalog::reference::ResolvedSelection,
         name: &str,
@@ -284,9 +287,16 @@ impl KeyWire {
         if let Some(key) = fujimod_catalog_wiring::analog_key(selection, name)? {
             return Ok(Self::Analog(key));
         }
+        if let Some(pattern) = fujimod_catalog_wiring::contact_pattern(selection, name)? {
+            return Ok(Self::Contacts(pattern));
+        }
         fujimod_catalog_wiring::dial_step(selection, name)?
             .map(Self::Dial)
-            .ok_or_else(|| format!("{name} has no declared GPIO contact, ADC band or dial step"))
+            .ok_or_else(|| {
+                format!(
+                    "{name} has no declared GPIO contact, ADC band, contact pattern or dial step"
+                )
+            })
     }
 }
 
@@ -395,6 +405,13 @@ pub fn key_input(session: &mut Session, wire: &KeyWire, pressed: bool) -> Result
             DialCounter::Encoder(name) => session.rotate(name, i32::from(step.direction)),
         },
         KeyWire::Dial(_) => Ok(()),
+        KeyWire::Contacts(pattern) if pressed => {
+            for &(port, pin, level) in &pattern.contacts {
+                gpio_input(session, port, pin, level)?;
+            }
+            Ok(())
+        }
+        KeyWire::Contacts(_) => Ok(()),
     }
 }
 
@@ -1115,7 +1132,7 @@ mod tests {
         let error = KeyWire::resolve(&xt3, "CMD_NOWHERE").err().unwrap();
         assert_eq!(
             error,
-            "CMD_NOWHERE has no declared GPIO contact, ADC band or dial step"
+            "CMD_NOWHERE has no declared GPIO contact, ADC band, contact pattern or dial step"
         );
     }
 
