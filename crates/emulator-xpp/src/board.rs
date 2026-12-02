@@ -155,6 +155,10 @@ pub enum BlockWork {
         /// are the still development's, the color unit's the rest.
         #[serde(default)]
         tone: Option<u64>,
+        /// Base of the still YCbCr unit's register block: its chroma pair and
+        /// luma bands are the still development's, in place of the color unit's.
+        #[serde(default)]
+        ycbcr: Option<u64>,
         /// Reference (R, G, B) gains at which the declared scene renders neutral.
         #[serde(default)]
         white_balance: Option<[u32; 3]>,
@@ -693,8 +697,8 @@ pub fn build(
         .iter()
         .any(|n| matches!(&n.model, Model::RegisterBlock { base, .. } if *base == AUDIO_SOURCE.0))
         .then(blocks::Published::default);
-    // The color unit and the still tone unit a development engine reads,
-    // published by their blocks.
+    // The color unit, the still tone unit and the still YCbCr unit a
+    // development engine reads, published by their blocks.
     let color = spec.nodes.iter().find_map(|n| match &n.model {
         Model::RegisterBlock {
             work:
@@ -702,6 +706,7 @@ pub fn build(
                     color: Some(base),
                     white_balance,
                     tone,
+                    ycbcr,
                     ..
                 }),
             ..
@@ -710,6 +715,8 @@ pub fn build(
             blocks::Published::default(),
             *white_balance,
             *tone,
+            blocks::Published::default(),
+            *ycbcr,
             blocks::Published::default(),
         )),
         _ => None,
@@ -784,6 +791,7 @@ pub fn build(
     });
     let mut color_published = false;
     let mut tone_published = false;
+    let mut ycbcr_published = false;
     for node in spec.nodes {
         if nodes.contains_key(&node.name) {
             return Err("Repeated X-Processor Pro node".into());
@@ -1070,7 +1078,7 @@ pub fn build(
                     }
                     if let (
                         blocks::Work::Develop { .. },
-                        Some((_, words, reference, tone, tone_words)),
+                        Some((_, words, reference, tone, tone_words, ycbcr, ycbcr_words)),
                     ) = (law, &color)
                     {
                         let reference = reference
@@ -1079,9 +1087,13 @@ pub fn build(
                         if tone.is_some() {
                             model = model.with_tone(tone_words.clone())?;
                         }
+                        if ycbcr.is_some() {
+                            model = model.with_ycbcr(ycbcr_words.clone())?;
+                        }
                     }
                 }
-                if let Some((unit, words, _, tone, tone_words)) = color.as_ref() {
+                if let Some((unit, words, _, tone, tone_words, ycbcr, ycbcr_words)) = color.as_ref()
+                {
                     if *unit == base {
                         model = model.with_published(words.clone());
                         color_published = true;
@@ -1089,6 +1101,10 @@ pub fn build(
                     if *tone == Some(base) {
                         model = model.with_published(tone_words.clone());
                         tone_published = true;
+                    }
+                    if *ycbcr == Some(base) {
+                        model = model.with_published(ycbcr_words.clone());
+                        ycbcr_published = true;
                     }
                 }
                 if let Some(image) = live_view_image {
@@ -1645,6 +1661,9 @@ pub fn build(
     }
     if color.as_ref().is_some_and(|c| c.3.is_some()) && !tone_published {
         return Err("the still tone unit must be a register block".into());
+    }
+    if color.as_ref().is_some_and(|c| c.5.is_some()) && !ycbcr_published {
+        return Err("the still YCbCr unit must be a register block".into());
     }
     let interrupts = InterruptMap {
         gic: Box::new(gicv2::Gic::new(cores, spec.gic.lines)),
