@@ -6130,6 +6130,7 @@ class ResetStillDevelopment(TypedDict, total=False):
     source_phase: Required[tuple[int, int]]
     tone: NotRequired[int | None]
     white_balance_reference: NotRequired[list[int] | None]
+    ycbcr: NotRequired[int | None]
 
 
 class ResetStrobe(TypedDict, total=False):
