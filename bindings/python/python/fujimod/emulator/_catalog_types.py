@@ -6046,6 +6046,7 @@ class ResetSelect(TypedDict, total=False):
 class ResetSensorFrame(TypedDict, total=False):
     basis: Required[str]
     profile: Required[str]
+    tile_phase: Required[tuple[int, int]]
 
 
 class ResetSensorInput(TypedDict, total=False):
