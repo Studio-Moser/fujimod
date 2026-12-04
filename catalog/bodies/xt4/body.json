@@ -225,8 +225,16 @@
         "bytes_per_second": 384000,
         "irq_at_end": true
       },
+      "xp4_video": {
+        "basis": "X-T4 2.12 video unit at 0xffe00000 (page base in 0x1ab212c, set by 0x11cfb94): the X-T3 5.11 Mali-V61 host interface, driven by the H.264 and H.265 encoder paths of one driver. The reset and map code (0x11cfe44, 0x11cfecc) writes +0x50, polls +0x10 for 0xffff, then maps the session; the driver tasks (0x11ccc80 and neighbours) run the queue pages at VPU address 0x10079000 (0x11d0004, the page-table fill near 0x10079 in 0x11cefe8) with the X-T3 message codes (JOB 0x3f1, SET_OPTION 0x3f2, GO 0x3e9, STOP 0x3ea, OUTPUT_FLUSH 0x3ec) and answers 0x7d1.. (0x11d0270). Its interrupt is row 0x61 of the table at 0x15836bc: line 138, the X-T3's. The 1 ms answer delay is a stand-in. The encoder is H.264, the stock default of the movie format: the header handler of the H.264 end callback (0x11cae60) loops forever on any NAL that is not an SPS or PPS, and the H.265 one (0x11cac8c) on any that is not a VPS, SPS or PPS.",
+        "base": 4292870144,
+        "irq": 138,
+        "ticks": 54000,
+        "queues": 268931072,
+        "encoder": "h264"
+      },
       "xp4_still_develop": {
-        "basis": "X-T4 2.12 still capture: sensor RAW DMA channel 0 writes one full frame of 6276 x 4212 16-bit samples (format code 4 at +0x5c) at 0x47497fd0 with a pitch of 0x31e0, where live view writes 6240 x 86 strips on the same channel. The RECC still bands then read 2088 x 6256 regions from 0x47508380, line 36 and sample 24 of that frame, so the picture lies inside a margin of 24 samples and 36 lines; the colour filter sites follow the frame's DMA address. Any frame of 1024 lines or more is a still picture. RAW CONVERSION reads a RAF's samples back into a buffer from the RAF's sixth line (the buffer's first samples equal that line's), and RECC develops it from the buffer's start (mode 0x621000); the colour filter site there is line 0, sample 0 of the RECC tile, the site that develops the conversion with the camera's own colours.",
+        "basis": "X-T4 2.12 still capture: sensor RAW DMA channel 0 writes one full frame of 6276 x 4212 16-bit samples (format code 4 at +0x5c) at 0x47497fd0 with a pitch of 0x31e0, where live view writes 6240 x 86 strips on the same channel. The RECC still bands then read 2088 x 6256 regions from 0x47508380, line 36 and sample 24 of that frame, so the picture lies inside a margin of 24 samples and 36 lines; the colour filter sites follow the frame's DMA address. Any frame of 1024 lines or more is a still picture. RAW CONVERSION reads a RAF's samples back into a buffer from the RAF's sixth line (the buffer's first samples equal that line's), and RECC develops it from the buffer's start (mode 0x621000); the colour filter site there is line 0, sample 0 of the RECC tile, the site that develops the conversion with the camera's own colours. The sensor's daylight white balance is the X-T4 RAF WB_GRBLevelsStandard daylight entry, 302 617 486. The AWB subtracts the pedestal from each colour statistics cell as 1024 times 168 (red, blue) and 420 (green): 0x22a9fb8 splits those counts from a 63 x 96 cell at an eighth of its samples, 756. At S2 the firmware reprograms its statistics bank configuration (0x2d602a0 and 0x2d603bc, +0x10) to 129 x 96 cells for the still frame, so a still cell counts 756 x 129 / 63 = 1548. It measures the still read-out's black from three optical-black statistics blocks the input buffer writes (ids 0x10..0x12, read by 0x2282968; windows at 0x1ac / 0x1b0 + 8i, destinations at 0x274 + 8i): 512 a sample gives the black of 127 that live view uses, and with no blocks the still black is 0xffff and clears the capture's colour statistics. Sensor exposure: gain code in registers 0x30 / 0x31 at 4095 / (4095 - code) (0x24132a8), shutter line in 0x18 / 0x19 (0x24176cc), live frames of 1547 lines (readout register 0x48 = 7) and 1701 (0x48 = 3) as 0x2417958 holds them in sixteenths of a line; register 0x02 is written once the sensor is programmed. Fitted, not decoded: 500 exposed lines integrate as long as the reference exposure, and the still read-out (shutter line 0 or 1, timed by the mechanical shutter) exposes 0.15 of the last live frame.",
         "optical_black": [
           24,
           36
@@ -235,10 +243,42 @@
         "file_site": [
           0,
           0
-        ]
+        ],
+        "sensor_daylight": [
+          302,
+          617,
+          486
+        ],
+        "statistics_cell_samples": 756,
+        "still_statistics_cell_samples": 1548,
+        "sensor_exposure": {
+          "gain_register": 48,
+          "shutter_register": 24,
+          "readout_register": 72,
+          "readout_lines": [
+            [
+              7,
+              1547
+            ],
+            [
+              3,
+              1701
+            ]
+          ],
+          "reference_lines": 500,
+          "programmed_register": 2,
+          "still_permille": 150
+        },
+        "optical_black_level": 512
+      },
+      "xp4_sensor_frame_timing": {
+        "basis": "X-T4 2.12 4K 23.98P recording. The sensor runs from the timing generator of the sensor command block: each time the firmware sets a sensor mode it writes the frame length in lines at +0x194 (bits 15..0) and the line length in sensor clocks at +0x198 (bits 15..0), and repeats both in a second bank at +0x1a0. At the record start it selects sensor readout 0 (register 0x01 = 0; 5 in movie live view, 11 in still live view) and writes 7176 lines of 418 clocks. Movie live view writes 5744 lines of 418 clocks, which at 72 MHz is the 29.988 frames a second of the firmware's sensor mode table at 0x266a680 (row 31). 7176 lines of 418 clocks at 72 MHz last 41.66 ms: 24.00 frames a second, 0.1 % from the recording's 24000/1001. The still read-out also selects readout 0, with a shutter line (registers 0x18 low, 0x19 high; 0x24176cc) of 1: the mechanical shutter times it, so it keeps the stand-in period, as do the other readouts. With the stand-in 59.94 Hz period the emulated record captured 59 frames in its first second, filled the 58-entry frame list before its first second of sound was complete and halted the camera. The generator words are the firmware's writes, read in emulation; the 72 MHz clock is the mode table's, not measured.",
+        "readout": 0,
+        "shutter_register": 24,
+        "clock_hz": 72000000
       },
       "gpio_interrupts": {
-        "basis": "Stabilizer ready pad 0.4 on two level-sensitive interrupt inputs: GIC 171 is asserted while the pad is low (the controller has booted after its reset release) and GIC 155 while it is high (the controller has answered the first frame of its link). The camera waits on each in turn while it opens the link.",
+        "basis": "Stabilizer ready pad 0.4 on two level-sensitive interrupt inputs: GIC 171 is asserted while the pad is low (the controller has booted after its reset release) and GIC 155 while it is high (the controller has answered the first frame of its link). The camera waits on each in turn while it opens the link. Shutter button: key scanner rows 4 and 5 of X-T4 2.12 (table 0x0172c034) are interrupt-kind inputs on GPIO 0.0 (S1) and 0.1 (S2). The running firmware enables GIC lines 167 and 168, the X-T3 shutter lines; in a strict run each row reads pressed while its pad is held low with the pad routed to that line, and released again after. Each line is asserted while its pad is low. Lens ready pad 15.1 on two level-sensitive interrupt inputs, as rows 0x6f to 0x72 of the X-T4 2.12 interrupt source table (0x015836bc) name them: GIC 182 is asserted while the pad is low (handler 0x011e2ae0) and GIC 166 while it is high (handler 0x011e2aac); both handlers read pad 15.1. After it powers the lens the camera starts a timeout and waits for line 166 (0x011ef898); when the line never comes it powers the lens off and starts over. The lens mount declares line 182; this route adds line 166.",
         "routes": [
           {
             "port": 0,
@@ -250,6 +290,24 @@
             "port": 0,
             "pin": 4,
             "line": 155,
+            "active_high": true
+          },
+          {
+            "port": 0,
+            "pin": 0,
+            "line": 167,
+            "active_high": false
+          },
+          {
+            "port": 0,
+            "pin": 1,
+            "line": 168,
+            "active_high": false
+          },
+          {
+            "port": 15,
+            "pin": 1,
+            "line": 166,
             "active_high": true
           }
         ]
@@ -679,7 +737,26 @@
       "thermal-0",
       "thermal-8",
       "thermal-10"
-    ]
+    ],
+    "xp4_lens_mount": {
+      "controller_id": "spi0",
+      "detect_connection_id": "xt4-lens-detect",
+      "sense_connection_ids": [
+        "xt4-lens-sense-0",
+        "xt4-lens-sense-1",
+        "xt4-lens-sense-2",
+        "xt4-lens-sense-3"
+      ],
+      "supply_connection_ids": [
+        "xt4-lens-supply-0",
+        "xt4-lens-supply-1"
+      ],
+      "ready_connection_id": "xt4-lens-ready",
+      "lens_part_id": "xf16-80-lens",
+      "mounted": true,
+      "miso_high": true,
+      "supply_data_only": true
+    }
   },
   "storage_slots": [
     {
@@ -907,6 +984,24 @@
       }
     },
     {
+      "id": "controls-gpio-7-13",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 7,
+          "pin": 13,
+          "active_level": false
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt4-212"
+        ]
+      }
+    },
+    {
       "id": "controls-gpio-7-14",
       "kind": "control",
       "signals": [
@@ -979,6 +1074,24 @@
       }
     },
     {
+      "id": "controls-gpio-9-4",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 9,
+          "pin": 4,
+          "active_level": false
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt4-212"
+        ]
+      }
+    },
+    {
       "id": "controls-gpio-9-5",
       "kind": "control",
       "signals": [
@@ -1031,12 +1144,198 @@
           "xt4-212"
         ]
       }
+    },
+    {
+      "id": "controls-contacts-4-7-4-8",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 4,
+          "pin": 7,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 4,
+          "pin": 8,
+          "active_level": true
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt4-212"
+        ]
+      }
+    },
+    {
+      "id": "controls-contacts-7-3-7-4-7-5-7-6",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 7,
+          "pin": 3,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 7,
+          "pin": 4,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 7,
+          "pin": 5,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 7,
+          "pin": 6,
+          "active_level": true
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt4-212"
+        ]
+      }
+    },
+    {
+      "id": "xt4-shutter-s1",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 0,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "xt4-shutter-s2",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 1,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-detect",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 11,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-supply-0",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 12,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-supply-1",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 13,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-sense-0",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 11,
+          "pin": 0,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-sense-1",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 11,
+          "pin": 1,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-sense-2",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 11,
+          "pin": 2,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-sense-3",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 15,
+          "pin": 0,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "xt4-lens-ready",
+      "kind": "lens",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 15,
+          "pin": 1,
+          "active_level": false
+        },
+        {
+          "kind": "interrupt",
+          "controller_id": "gic-distributor",
+          "line": 182
+        }
+      ]
     }
   ],
   "parts": [
     "xt4-serial-nor",
     "xt3-power-registers",
-    "xt3-image-sensor"
+    "xt3-image-sensor",
+    "xf16-80-lens"
   ],
   "wiring": [
     {
@@ -1053,6 +1352,11 @@
       "source_id": "xt3-image-sensor",
       "target_id": "imaging-receiver",
       "signal": "image_data"
+    },
+    {
+      "source_id": "spi0",
+      "target_id": "xf16-80-lens",
+      "signal": "serial_data"
     }
   ]
 }

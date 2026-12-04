@@ -2,6 +2,8 @@
 
 mod bank_control;
 
+mod bus_dram;
+
 mod byte_i2c;
 mod card_media;
 mod coherent_scanout;
@@ -9,6 +11,7 @@ mod decompressor;
 mod ff61_controller;
 mod functional_system_control;
 mod imaging_frame_start_pulse;
+mod imaging_frame_timing;
 mod io_groups;
 mod jpeg_decoder;
 mod lens_link;
@@ -33,3 +36,5 @@ mod still_develop;
 mod still_resize;
 mod support;
 mod write_ranges;
+
+mod sensor_single_read;

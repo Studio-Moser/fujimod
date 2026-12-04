@@ -86,8 +86,11 @@ pub(crate) fn build(
         xp4_lens_link,
         checksum_power_spi,
         checksum_power_alarm,
+        checksum_power_rules,
         imaging,
         imaging_frame_start_pulse,
+        imaging_frame_timing,
+        sensor_single_read_descriptor,
         imaging_still_scene,
         movdc,
         movdc_packed10,
@@ -495,9 +498,16 @@ pub(crate) fn build(
     } else if !adc_dials.is_empty() {
         return Err("XP4 ADC dials require the ADC".into());
     }
+    if sensor_single_read_descriptor && imaging.is_none() {
+        return Err("Sensor single-read descriptor requires the imaging wiring".into());
+    }
     if imaging_frame_start_pulse.is_some() && imaging.is_none() {
         return Err("An imaging frame start pulse requires the imaging wiring".into());
     }
+    if imaging_frame_timing.is_some() && imaging.is_none() {
+        return Err("Imaging frame timing requires the imaging wiring".into());
+    }
+    let frame_timing = imaging_frame_timing.map(|t| t.generator()).transpose()?;
     if imaging_still_scene.is_some() && imaging.is_none() {
         return Err("An imaging still scene requires the imaging wiring".into());
     }
@@ -521,7 +531,9 @@ pub(crate) fn build(
                 ibuf,
                 statistics_in_memory,
                 imaging_frame_start_pulse,
+                frame_timing,
                 imaging_still_scene,
+                sensor_single_read_descriptor,
             )?;
     }
     if !movdc.is_empty() {
@@ -536,13 +548,14 @@ pub(crate) fn build(
             .get_or_insert_with(devices::Devices::empty)
             .dmp(base, irq)?;
     }
-    for (base, pixel_ticks, first, second, layout, video) in lcdc {
+    for (base, pixel_ticks, first, second, layout, video, overlay) in lcdc {
         devices.get_or_insert_with(devices::Devices::empty).lcdc(
             base,
             pixel_ticks,
             [first, second],
             layout.as_deref(),
             video.as_deref(),
+            overlay.as_deref(),
         )?;
     }
     if let Some(lens) = &xp4_lens_link {
@@ -600,6 +613,9 @@ pub(crate) fn build(
     if checksum_power_alarm.is_some() && checksum_power_spi.is_none() {
         return Err("A power alarm requires the checksum power SPI peer".into());
     }
+    if checksum_power_rules.is_some() && checksum_power_spi.is_none() {
+        return Err("Power peer rules require the checksum power SPI peer".into());
+    }
     if let Some((base, idle, port, pin, high, inputs, disable_writes, rtc, retained_registers)) =
         checksum_power_spi
     {
@@ -616,6 +632,7 @@ pub(crate) fn build(
                 rtc,
                 retained_registers,
                 checksum_power_alarm,
+                checksum_power_rules,
             )?;
     }
     if let Some(config) = stabilizer_link {

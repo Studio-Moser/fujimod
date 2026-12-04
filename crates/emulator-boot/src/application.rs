@@ -518,20 +518,15 @@ impl Started {
             |_, _| Ok(()),
         )?;
         let (instructions, now) = self.progress();
-        let state = match &self.board {
-            Board::Shared(session) => session.board.state(),
-        };
-        let stubs = match &self.board {
-            Board::Shared(session) => session.board.discovery_callee_stubs(),
-        };
-        let mut result = json!({
+        let Board::Shared(session) = &self.board;
+        Ok(json!({
             "engine": self.engine,
             "instructions": instructions,
             "now": now,
-            "discovery_callee_stubs": stubs,
-        });
-        result["state"] = state;
-        Ok(result)
+            "discovery_callee_stubs": session.board.discovery_callee_stubs(),
+            "run_report": session.board.run_report()?,
+            "state": session.board.state(),
+        }))
     }
 }
 
@@ -575,7 +570,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
     {
         return Err("application update differs from the catalog identity".into());
     }
-    let (document, mut flash, images, assets) = match &startup.plan {
+    let (document, mut flash, mut images, assets) = match &startup.plan {
         Some(plan) => {
             let document: PlanFile = serde_json::from_slice(&bytes(Path::new(""), plan)?)
                 .map_err(|error| format!("{}: {error}", plan.display()))?;
@@ -628,7 +623,35 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         let nor = flash
             .as_mut()
             .ok_or("camera settings need the plan's flash")?;
-        crate::journal_settings::place(resolved, nor, &startup.camera_settings)?
+        let catalog_header = resolved
+            .reference
+            .settings
+            .as_ref()
+            .and_then(|layout| layout.profile.as_ref())
+            .filter(|profile| profile.power_register.is_none())
+            .and_then(|profile| profile.loader_offset);
+        if let (None, Some(offset)) = (&startup.plan, catalog_header) {
+            let address = resolved
+                .reference
+                .application_startup
+                .as_ref()
+                .ok_or("camera settings need a catalog startup record")?
+                .loader_handoff
+                .address;
+            let (_, handoff) = images
+                .iter_mut()
+                .find(|(base, _)| *base == address)
+                .ok_or("camera settings need the loader handoff image")?;
+            crate::journal_settings::place_catalog_profile(
+                resolved,
+                nor,
+                handoff,
+                offset,
+                &startup.camera_settings,
+            )?
+        } else {
+            crate::journal_settings::place(resolved, nor, &startup.camera_settings)?
+        }
     };
     let mut files = document.card_files;
     for (name, bytes) in crate::media::read_files(&startup.card_files)? {
@@ -658,7 +681,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         Mode::Strict
     };
     let body = &resolved.reference;
-    let board = match (body.soc.id.as_str(), document.board) {
+    let mut board = match (body.soc.id.as_str(), document.board) {
         ("xp4", Plan::Xp4 { registers, labels }) => {
             fujimod_emulator::board::factory::validate_engine(
                 engine,
@@ -789,6 +812,15 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         Some(RunInputs::Xp4(inputs)) => inputs.ticks_per_second,
         _ => 54_000_000,
     };
+    let Board::Shared(session) = &mut board;
+    session.board.set_report_tick_rate(ticks_per_second);
+    if mode == Mode::Strict
+        && let Some(readiness) = body.rec_readiness.clone()
+    {
+        session.board.observe_shooting_screen(move |board| {
+            crate::rec_observation::shooting_screen(board, &readiness)
+        });
+    }
     Ok(Started {
         board,
         card_image,

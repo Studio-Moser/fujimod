@@ -428,6 +428,9 @@ class Board:
         scene: str | PathLike[str] | None = None,
         sensor_image: Mapping[str, object] | None = None,
         patch: str | PathLike[str] | None = None,
+        picture: str | PathLike[str] | None = None,
+        picture_ev: float | None = None,
+        picture_focus: str | None = None,
         engine: Literal["unicorn", "hypervisor"] | None = None,
         execution_policy: ExecutionPolicy | None = None,
         boot: Literal["stock", "sd-card", "autostart"] | None = None,
@@ -454,6 +457,13 @@ class Board:
         record under FUJIMOD_FIRMWARE_LIBRARY, or the current directory when
         that is unset, unless `firmware_files` names `update` and `boot_rom`.
         `settings` names camera settings such as `{"language": "en"}`.
+        `picture` is what the camera sees: `bars`, `none`, a `video:` or
+        `fifo:` source, or the path of an uncompressed 24- or 32-bit BMP; the
+        flat stand-in when omitted (`set_scene_picture` changes it later).
+        `picture_ev` is its brightness in stops relative to the sensor model's
+        reference, and `picture_focus` the lens position at which it is in
+        focus (`N` lens units or `N%` of the travel); `set_scene_ev` and
+        `set_scene_focus` change them later.
         Each card (`sd_card`, `sd_card_2`, `cfexpress_card`) is a mapping of
         `present`, `write_protected` and one of `files` (card path to
         `{"source": path}` or `{"bytes": data}`), `directory` or `image`,
@@ -528,6 +538,21 @@ class Board:
                 if type(text) is not str:
                     raise TypeError(f"{name} must be a string")
                 request[name] = text
+        if picture is not None:
+            if isinstance(picture, str):
+                request["picture"] = picture
+            elif isinstance(picture, PathLike):
+                request["picture"] = cls._input_path(picture, "picture")
+            else:
+                raise TypeError("picture must be a string or a path")
+        if picture_ev is not None:
+            if type(picture_ev) not in (int, float) or not math.isfinite(picture_ev):
+                raise TypeError("picture_ev must be a finite number of stops")
+            request["picture_ev"] = float(picture_ev)
+        if picture_focus is not None:
+            if type(picture_focus) is not str:
+                raise TypeError("picture_focus must be a string")
+            request["picture_focus"] = picture_focus
         if loader_image is not None:
             if not isinstance(loader_image, Mapping) or set(loader_image) != {
                 "path",
@@ -582,6 +607,11 @@ class Board:
         """
         self._ensure_open()
         return _boot_report(json.loads(self._native.status()))
+
+    def run_report(self) -> dict[str, object]:
+        """Read board timing, observed boot milestones, and device costs."""
+        self._ensure_open()
+        return _json_object(json.loads(self._native.run_report()))
 
     def release_holds(self) -> None:
         """Release the boot controls held by a `run_to_rec=False` open.

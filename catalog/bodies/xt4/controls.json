@@ -71,12 +71,19 @@
       "location": "rear",
       "manual_page": 255,
       "face": "AE-L",
+      "connection_ids": [
+        "controls-gpio-9-4"
+      ],
       "assignable": true,
       "pushable": true,
       "default_function": "AE LOCK ONLY",
       "mechanical": false,
       "behavior": {
-        "kind": "button"
+        "kind": "button",
+        "press": {
+          "kind": "scanner_row",
+          "row": "row-8"
+        }
       }
     },
     "af_on_button": {
@@ -84,12 +91,19 @@
       "location": "rear",
       "manual_page": 255,
       "face": "AFON",
+      "connection_ids": [
+        "controls-gpio-7-13"
+      ],
       "assignable": true,
       "pushable": true,
       "default_function": "AF-ON",
       "mechanical": false,
       "behavior": {
-        "kind": "button"
+        "kind": "button",
+        "press": {
+          "kind": "scanner_row",
+          "row": "row-24"
+        }
       }
     },
     "battery_chamber_cover_latch": {
@@ -366,6 +380,9 @@
       "location": "front",
       "manual_page": 69,
       "short_name": "FOCUS",
+      "connection_ids": [
+        "controls-contacts-4-7-4-8"
+      ],
       "assignable": false,
       "pushable": false,
       "positions": [
@@ -388,13 +405,28 @@
         "kind": "switch",
         "positions": [
           {
-            "id": "S"
+            "id": "S",
+            "key": {
+              "kind": "debug_key",
+              "name": "MF_AF_A"
+            },
+            "asserted": true
           },
           {
-            "id": "C"
+            "id": "C",
+            "key": {
+              "kind": "debug_key",
+              "name": "MF_AF_C"
+            },
+            "asserted": true
           },
           {
-            "id": "M"
+            "id": "M",
+            "key": {
+              "kind": "debug_key",
+              "name": "MF_AF_M"
+            },
+            "asserted": true
           }
         ]
       }
@@ -405,7 +437,8 @@
       "manual_page": 5,
       "short_name": "FOCUS",
       "connection_ids": [
-        "controls-gpio-7-7"
+        "controls-gpio-7-7",
+        "controls-contacts-7-3-7-4-7-5-7-6"
       ],
       "assignable": false,
       "pushable": true,
@@ -414,10 +447,26 @@
       "behavior": {
         "kind": "pad",
         "directions": {
-          "up": null,
-          "down": null,
-          "left": null,
-          "right": null
+          "up": {
+            "kind": "debug_key",
+            "name": "8DIR_U"
+          },
+          "down": {
+            "kind": "debug_key",
+            "name": "8DIR_D"
+          },
+          "left": {
+            "kind": "debug_key",
+            "name": "8DIR_L"
+          },
+          "right": {
+            "kind": "debug_key",
+            "name": "8DIR_R"
+          }
+        },
+        "press": {
+          "kind": "debug_key",
+          "name": "8DIR_PUSH"
         }
       }
     },
@@ -794,6 +843,10 @@
       "location": "top",
       "manual_page": 48,
       "short_name": "SHUTTER",
+      "connection_ids": [
+        "xt4-shutter-s1",
+        "xt4-shutter-s2"
+      ],
       "assignable": false,
       "pushable": true,
       "default_function": "Half-press to focus and lock exposure when the corresponding shutter AF and shutter AE settings are on; press fully to take a picture.",
@@ -801,8 +854,22 @@
       "behavior": {
         "kind": "shutter",
         "stages": {
-          "full_press": null,
-          "half_press": null
+          "full_press": [
+            {
+              "kind": "debug_key",
+              "name": "S1"
+            },
+            {
+              "kind": "debug_key",
+              "name": "S2"
+            }
+          ],
+          "half_press": [
+            {
+              "kind": "debug_key",
+              "name": "S1"
+            }
+          ]
         }
       }
     },

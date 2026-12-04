@@ -574,6 +574,9 @@ pub struct Radiometry {
     pub rolling_references: Vec<RollingReference>,
     /// Invalid readouts while a sensor drive-mode change acquires sync.
     pub mode_change_frames: u8,
+    /// Drive modes (register 0 bits 2..7) whose entry keeps sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_modes: Vec<u8>,
     /// Declared saturation lux seconds.
     pub saturation_lux_seconds: f64,
     /// Declared leaf shutter; absent for a focal-plane body.
@@ -1953,6 +1956,9 @@ pub struct Lcdc {
     /// Declared video layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_layout: Option<String>,
+    /// Declared overlay layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_layout: Option<String>,
 }
 
 /// Declared loader dma facts.

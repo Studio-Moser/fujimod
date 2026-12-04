@@ -21,6 +21,8 @@ pub mod patch;
 mod png_writer;
 use fujimod_emulator_board_graph as graph;
 mod exr2;
+#[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+mod rec_observation;
 mod x70;
 #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
 pub mod xp5;
@@ -209,7 +211,9 @@ struct FirstStart {
 }
 /// A fully resolved run assembled before loading caller files or creating CPUs.
 pub struct Prepared {
-    resolved: ResolvedConfiguration,
+    // Boxed: the resolved configuration is about 19 KB, and every move of a
+    // Prepared value would otherwise copy it on the stack.
+    resolved: Box<ResolvedConfiguration>,
     execution: factory::Graph,
     execution_value: Value,
     plan: Plan,
@@ -357,17 +361,18 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
         &execution,
         execution_policy.instructions_per_tick,
     );
-    let (plan, devices_value, scene) = if construction {
+    let (plan, devices_value, scene, sensor_rgb) = if construction {
         exr2::assemble(&resolved, scene_input)?
     } else {
-        x70::assemble(
+        let (plan, devices_value, scene) = x70::assemble(
             &resolved.reference,
             configuration,
             resolved.start,
             dram_address_space_limit_bytes,
             inputs.ok_or("native X70 boot requires declared startup inputs")?,
             scene_input,
-        )?
+        )?;
+        (plan, devices_value, scene, None)
     };
     plan.validate_reset_outputs(
         &execution
@@ -386,7 +391,7 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             })
             .collect::<Vec<_>>(),
     )?;
-    let generated_assets = scene_input
+    let mut generated_assets = scene_input
         .generated_assets
         .iter()
         .map(|asset| {
@@ -397,6 +402,13 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    if let Some(rgb) = sensor_rgb {
+        generated_assets.push(Generated {
+            name: exr2::SENSOR_FRAMES.into(),
+            size: rgb.len(),
+            pattern: rgb,
+        });
+    }
     let mut core_indexes = BTreeMap::new();
     for (index, processor) in resolved.reference.soc.processors.iter().enumerate() {
         core_indexes.insert(processor.id.as_str(), index);
@@ -491,7 +503,7 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
         address: rom_identity.address,
     };
     Ok(Prepared {
-        resolved,
+        resolved: Box::new(resolved),
         execution,
         execution_value,
         plan,
@@ -1813,6 +1825,7 @@ fn open_prepared_epoch(
         options = options.with_epoch(tick, counts);
     }
     let mut board = graph.build(options, bus, None)?;
+    board.set_report_tick_rate(EXR2_TICKS_PER_SECOND);
     for controller in built.core_interrupts {
         board.configure_core_interrupts(
             controller.core,
@@ -1891,6 +1904,12 @@ fn observe(session: &Session, spec: &Prepared, presses: usize) -> Result<RecRepo
             .transpose()?
             .unwrap_or(0)
             != 0;
+    let scanout_instance = presented_instances(&session.scanout_state(&o.scanout)?)
+        .into_iter()
+        .next();
+    if scanout_instance.is_some() {
+        session.board.note_first_frame();
+    }
     Ok(RecReport {
         status: "running".into(),
         instructions: session.board.instruction_counts().iter().sum(),
@@ -1903,9 +1922,7 @@ fn observe(session: &Session, spec: &Prepared, presses: usize) -> Result<RecRepo
         pending,
         setup_presses: presses,
         translation_cache_size_bytes: session.board.translation_cache_size_bytes(),
-        scanout_instance: presented_instances(&session.scanout_state(&o.scanout)?)
-            .into_iter()
-            .next(),
+        scanout_instance,
         failure: None,
         discovery_callee_stubs: session.board.discovery_callee_stubs(),
     })
@@ -2226,6 +2243,7 @@ fn to_rec_inner(
             && presented
         {
             report.status = "rec".into();
+            session.board.note_shooting_screen();
             return Ok(report);
         }
         let result = if driver.automatic_setup
@@ -2339,6 +2357,7 @@ pub fn status(session: &Session) -> Result<RecReport, String> {
         && !report.pending
         && presented
     {
+        session.board.note_shooting_screen();
         "rec"
     } else if report.failure.is_some() {
         "stopped"

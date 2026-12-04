@@ -108,6 +108,9 @@ impl SerialChannel {
     pub(super) fn status_input(&mut self, register: u8, value: u8) -> Result<(), String> {
         self.wiring.endpoint.status_input(register, value)
     }
+    pub(super) fn backup_power_lost(&mut self, at: u64) -> Result<(), String> {
+        self.wiring.endpoint.backup_power_lost(0x50..0x60, at)
+    }
     pub(super) fn status_value(&self, register: u8) -> Result<u8, String> {
         self.wiring.endpoint.status_value(register)
     }
@@ -302,6 +305,15 @@ impl Device for SerialChannel {
                 }
             }
             3 => self.registers[3] &= !(value as u32 & 0xffff),
+            0 => {
+                // Clearing the transfer enable (bit 7) closes the transfer
+                // for the attached part.
+                let closed = self.registers[0] & 0x80 != 0 && value & 0x80 == 0;
+                self.registers[0] = value as u32;
+                if closed && let Err(e) = self.wiring.endpoint.end_transfer() {
+                    cx.fail(e);
+                }
+            }
             _ => {
                 self.registers[o] = value as u32;
                 if o == 2 && value & 0x10000000 != 0 {

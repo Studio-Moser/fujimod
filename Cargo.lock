@@ -2855,6 +2855,7 @@ dependencies = [
  "fujimod-emulator-exr2-resources",
  "fujimod-emulator-parts-io",
  "fujimod-emulator-parts-lens",
+ "fujimod-emulator-parts-word-registers",
  "fujimod-workspace-hack",
  "serde",
  "serde_json",
@@ -3128,6 +3129,7 @@ dependencies = [
  "fujimod-emulator-exr2-serial",
  "fujimod-emulator-exr2-storage",
  "fujimod-emulator-exr2-system",
+ "fujimod-emulator-parts-wifi",
  "fujimod-workspace-hack",
 ]
 
@@ -3189,6 +3191,7 @@ dependencies = [
  "aes-kw",
  "ciborium",
  "fujimod-emulator-devices",
+ "fujimod-emulator-ip",
  "fujimod-workspace-hack",
  "hmac 0.13.0",
  "pbkdf2",
@@ -3196,6 +3199,17 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "smoltcp",
+]
+
+[[package]]
+name = "fujimod-emulator-parts-word-registers"
+version = "0.1.0"
+dependencies = [
+ "fujimod-emulator-devices",
+ "fujimod-emulator-parts-io",
+ "fujimod-workspace-hack",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3467,6 +3481,7 @@ dependencies = [
  "fujimod-emulator-ip-arm",
  "fujimod-emulator-ip-dmp",
  "fujimod-emulator-parts-controls",
+ "fujimod-emulator-parts-wifi",
  "fujimod-emulator-session",
  "fujimod-emulator-storage",
  "fujimod-emulator-xp4-display",
@@ -3477,6 +3492,7 @@ dependencies = [
  "fujimod-workspace-hack",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

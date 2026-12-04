@@ -85,3 +85,5 @@ pub use fujimod_emulator_boot::SnapshotFile;
 pub use fujimod_emulator_boot::{BootRomUse, StartupPath};
 /// The CPU execution policy a request selects.
 pub use fujimod_emulator_cpu::ExecutionPolicy;
+/// What a camera sees ([`Request::picture`]) and changes to it.
+pub use fujimod_emulator_session::{SceneChange, SceneFocus, ScenePicture};

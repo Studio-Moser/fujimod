@@ -2,7 +2,7 @@
 //! Unmapped statistic fields remain explore accesses; see ae-pipeline.md.
 //!
 //! With a sensor exposure ([`Statistics::with_sensor_scene`]) each completion measures the
-//! host scene the sensor sees (`XT5_SCENE`, or an 18% grey card when none is set) through the
+//! host scene the sensor sees (the board's picture, or an 18% grey card when it shows none) through the
 //! X-T5 sensor response at the exposure read at that completion
 //! ([`fujimod_emulator_imaging::xtrans::Response::xt5`]): colour gains, the 1024 pedestal and
 //! clipping at 16383, so the firmware's AE and AWB see their own programming. A run-definition
@@ -158,9 +158,19 @@ fn host_number(name: &str, default: f64) -> f64 {
 impl FocusFrame {
     /// The frame at board time `now` and relative exposure `exposure`. One frame serves the
     /// three outputs of the same completion, so the newest frame is kept.
-    pub fn at(now: u64, exposure: f64, window: Option<FocusWindow>) -> Result<Self, String> {
+    ///
+    /// `scene` is the board's picture ([`fujimod_emulator_imaging::frame::scene_of`]) and
+    /// `focus` where it is in focus ([`fujimod_emulator_imaging::frame::focus_of`]).
+    pub fn at(
+        now: u64,
+        exposure: f64,
+        window: Option<FocusWindow>,
+        scene: Option<&std::sync::Arc<fujimod_emulator_imaging::frame::Scene>>,
+        focus: Option<fujimod_emulator_imaging::focus::SceneFocus>,
+    ) -> Result<Self, String> {
         use fujimod_emulator_imaging::{focus, frame};
-        static KEPT: Mutex<Option<((u64, u64, Option<[u64; 6]>), FocusFrame)>> = Mutex::new(None);
+        type Key = (u64, u64, Option<[u64; 6]>, (usize, u64));
+        static KEPT: Mutex<Option<(Key, FocusFrame)>> = Mutex::new(None);
         let window_key = window.map(|w| {
             [
                 w.columns as u64,
@@ -171,14 +181,15 @@ impl FocusFrame {
                 w.height.to_bits(),
             ]
         });
-        let key = (now, exposure.to_bits(), window_key);
+        // Boards of one process can show different pictures at the same time.
+        let key = (now, exposure.to_bits(), window_key, frame::scene_key(scene));
         if let Some((kept_key, kept)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
             && *kept_key == key
         {
             return Ok(kept.clone());
         }
-        let defocus = focus::sample(now).unwrap_or_default();
-        let made = match frame::host_scene() {
+        let defocus = focus::sample(now, focus).unwrap_or_default();
+        let made = match scene {
             None => Self::measure(&[], exposure, 0., window),
             Some(scene) => {
                 let mut rgb = Vec::with_capacity(FOCUS_WIDTH * FOCUS_LINES * 3);
@@ -503,12 +514,16 @@ impl Scene {
             ..Self::default()
         }
     }
-    /// [`Scene::sensor`] of the host scene (`XT5_SCENE`; an 18% grey card, sRGB 118, when none
-    /// is set) at `columns * 8` x `rows * 8` pixels, at relative exposure `exposure`.
-    fn host(columns: usize, rows: usize, exposure: f64) -> Result<Self, String> {
+    /// [`Scene::sensor`] of the board's picture `picture` (an 18% grey card, sRGB 118, when it
+    /// shows none) at `columns * 8` x `rows * 8` pixels, through `response`.
+    fn host(
+        columns: usize,
+        rows: usize,
+        response: xtrans::Response,
+        picture: Option<&fujimod_emulator_imaging::frame::Scene>,
+    ) -> Result<Self, String> {
         let (width, height) = (columns * 8, rows * 8);
-        let response = xtrans::Response::xt5(exposure);
-        let Some(scene) = fujimod_emulator_imaging::frame::host_scene() else {
+        let Some(scene) = picture else {
             return Ok(Self::sensor(
                 width,
                 height,
@@ -583,6 +598,14 @@ pub struct Statistics {
     /// The sensor exposure: measure the host scene through the sensor response
     /// ([`Statistics::with_sensor_scene`]).
     exposure: Option<ExposureHandle>,
+    /// The sensor's daylight white balance when it isn't the X-T5 model's
+    /// ([`Statistics::with_sensor_response`]).
+    daylight: Option<[u16; 3]>,
+    /// Samples one statistics cell sums ([`Statistics::with_sensor_response`]).
+    cell_samples: Option<u32>,
+    /// The sensor whose still read-out frames sum cells of another size, and that size
+    /// ([`Statistics::with_still_cells`]).
+    still_cells: Option<(Arc<Mutex<crate::sensor::SensorState>>, u32)>,
 }
 impl Statistics {
     /// Statistics whose SRAM is plain guest memory rather than a device window.
@@ -618,6 +641,9 @@ impl Statistics {
             bank_size,
             in_memory: false,
             exposure: None,
+            daylight: None,
+            cell_samples: None,
+            still_cells: None,
         })
     }
 
@@ -626,6 +652,58 @@ impl Statistics {
     pub fn with_sensor_scene(mut self, exposure: ExposureHandle) -> Self {
         self.exposure = Some(exposure);
         self
+    }
+
+    /// The sensor scene of another body: its daylight white balance `daylight` (green, red,
+    /// blue levels; [`xtrans::Response::daylight`]) instead of the X-T5 model's, and the samples
+    /// `cell_samples` each colour cell sums, split over the X-Trans sites (2 red, 5 green and 2
+    /// blue in 9), instead of [`Scene`]'s uniform count.
+    ///
+    /// X-T4 2.12 subtracts the pedestal from each colour cell as 1024 times such a count:
+    /// 0x23d1c28 (the AWB's copy of the planes) subtracts 1024 x 168 from red and blue and
+    /// 1024 x 420 from green, the counts 0x22a9fb8 splits from a 63 x 96 cell at an eighth of
+    /// its samples (756). Cells summed over another count shift every cell's colour by the
+    /// pedestal left in it, and the AWB then misjudges the scene.
+    pub fn with_sensor_response(
+        mut self,
+        daylight: Option<[u16; 3]>,
+        cell_samples: Option<u32>,
+    ) -> Self {
+        self.daylight = daylight;
+        self.cell_samples = cell_samples;
+        self
+    }
+
+    /// Let colour cells sum `samples` samples while `sensor` reads out a still picture
+    /// ([`crate::sensor::Sensor::still_readout`]) instead of the count of
+    /// [`Statistics::with_sensor_response`].
+    ///
+    /// X-T4 2.12 measures the still frame with cells twice as wide: at S2 it reprograms its
+    /// statistics bank configuration (0x2d602a0 and 0x2d603bc, 0x11c bytes each) from 63 x 96
+    /// cells (+0x10, +0x14) to 129 x 96, and its pedestal and level arithmetic then counts
+    /// 129 / 63 as many samples a cell. Cells of the live count leave the still statistics
+    /// at under half their level, and the capture's white balance misjudges the scene.
+    pub fn with_still_cells(mut self, sensor: crate::sensor::Sensor, samples: u32) -> Self {
+        self.still_cells = Some((sensor.0, samples));
+        self
+    }
+
+    /// Write `bytes` to a statistics destination: the banks this device serves, otherwise guest
+    /// memory.
+    pub fn write_raw(&self, cx: &mut Cx<'_>, destination: u64, bytes: &[u8]) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        if !self.in_memory
+            && destination >= self.base
+            && destination
+                .checked_add(bytes.len() as u64)
+                .is_some_and(|end| end <= self.base + (self.bank_size * 2) as u64)
+        {
+            let at = (destination - self.base) as usize;
+            s.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        } else {
+            cx.ram_write(destination, bytes)
+        }
     }
 
     pub fn complete(
@@ -646,20 +724,44 @@ impl Statistics {
         }
         let ae = matches!(planes, Planes::Ae);
         let relative = match &self.exposure {
-            Some(exposure) if !s.explicit => Some(exposure.lock().map_or(1., |e| e.relative())),
+            Some(exposure) if !s.explicit => Some(
+                exposure.lock().map_or(1., |e| e.relative())
+                    * fujimod_emulator_imaging::frame::scene_luminance(cx),
+            ),
             _ => None,
         };
         let focus = |frame: &dyn Fn(FocusFrame) -> Vec<u8>, size: usize| match relative {
             // A declared (uniform) statistics scene has no contrast.
             None => Ok(vec![0; size]),
-            Some(relative) => FocusFrame::at(cx.now(), relative, window).map(frame),
+            Some(relative) => FocusFrame::at(
+                cx.now(),
+                relative,
+                window,
+                fujimod_emulator_imaging::frame::scene_of(cx).as_ref(),
+                fujimod_emulator_imaging::frame::focus_of(cx),
+            )
+            .map(frame),
         };
         let mut bytes = match (planes, relative) {
             (Planes::FocusCells, _) => focus(&|f| f.cells, 0x2000)?,
             (Planes::FocusLevels, _) => focus(&|f| f.levels, 0x400)?,
             (Planes::FocusSums, _) => focus(&|f| f.sums, 0x400)?,
             (Planes::FocusFilters, _) => focus(&|f| f.filters, 0x1000)?,
-            (_, Some(relative)) => Scene::host(columns, rows, relative)?.planes(columns, rows, ae),
+            (_, Some(relative)) => {
+                let response = self.daylight.map_or_else(
+                    || xtrans::Response::xt5(relative),
+                    |levels| xtrans::Response::daylight(levels, relative),
+                );
+                let picture = fujimod_emulator_imaging::frame::scene_of(cx);
+                let mut scene = Scene::host(columns, rows, response, picture.as_deref())?;
+                if let Some(samples) = self.cell_samples {
+                    scene.ae_cell_area = match &self.still_cells {
+                        Some((sensor, still)) if sensor.lock().unwrap().still_readout => *still,
+                        _ => samples,
+                    };
+                }
+                scene.planes(columns, rows, ae || self.cell_samples.is_some())
+            }
             (_, None) => s.scene.planes(columns, rows, ae),
         };
         if matches!(planes, Planes::Rgb | Planes::Ae) {
@@ -822,6 +924,31 @@ mod tests {
         );
         assert_eq!(word(&bytes, 0, 7, 6), 0);
     }
+    /// Another body's sensor: an X-T4 grey card measured at the firmware's count (756 samples a
+    /// cell) leaves exactly the signal after the firmware subtracts 1024 x 168 / 420 / 168, in
+    /// the X-T4's daylight ratios.
+    #[test]
+    fn firmware_counted_cells_leave_the_signal_after_the_pedestal() {
+        let grey = vec![118u8; 16 * 16 * 3];
+        let mut scene = Scene::sensor(
+            16,
+            16,
+            &grey,
+            xtrans::Response::daylight([302, 617, 486], 1.),
+        );
+        scene.ae_cell_area = 756;
+        let bytes = scene.planes(16, 16, true);
+        let signal = |plane: usize, count: u32| {
+            f64::from(word(&bytes, plane, 3, 3) - 1024 * count) / f64::from(count)
+        };
+        let (r, g, b) = (signal(0, 168), signal(1, 420), signal(2, 168));
+        assert!(
+            (g - xtrans::srgb_to_linear(118) * xtrans::XT5_SCENE_WHITE).abs() < 1.,
+            "{g}"
+        );
+        assert!((r / g - 302. / 617.).abs() < 2e-3, "{}", r / g);
+        assert!((b / g - 302. / 486.).abs() < 2e-3, "{}", b / g);
+    }
     #[test]
     fn ae_xtrans_counts_include_black_pedestal() {
         let bytes = Scene::default().planes(16, 16, true);
@@ -864,6 +991,42 @@ mod tests {
         let clipped = Scene::sensor(16, 16, &white, xtrans::Response::xt5(8.));
         let samples = clipped.samples_per_cell;
         assert_eq!(word(&clipped.planes(1, 1, false), 1, 0, 0), 16383 * samples);
+    }
+    /// While the sensor reads out a still picture, colour cells sum the still cell count; live
+    /// frames keep the live count.
+    #[test]
+    fn still_readout_frames_sum_still_size_cells() {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        let sensor = crate::sensor::Sensor::new(None, crate::sensor::Gates::default());
+        let cells = |samples: u32| {
+            Statistics::in_memory(0x1000, 0x2000)
+                .unwrap()
+                .with_sensor_scene(ExposureHandle::default())
+                .with_sensor_response(Some([302, 617, 486]), Some(samples))
+        };
+        let switching = cells(756).with_still_cells(sensor.clone(), 1548);
+        let planes = |statistics: &Statistics| {
+            let mut host = RecordingHost {
+                ram: vec![0; 0xc00],
+                ram_base: 0x1000,
+                ..Default::default()
+            };
+            statistics
+                .complete(
+                    &mut Cx::new(&mut host, 0, 0, 0),
+                    0x1000,
+                    16,
+                    16,
+                    Planes::Rgb,
+                    None,
+                )
+                .unwrap();
+            host.ram
+        };
+        assert_eq!(planes(&switching), planes(&cells(756)));
+        sensor.0.lock().unwrap().still_readout = true;
+        assert_eq!(planes(&switching), planes(&cells(1548)));
+        assert_ne!(planes(&cells(1548)), planes(&cells(756)));
     }
     /// A sensor-scene statistics block measures the host scene at the exposure read at each
     /// completion; a run-definition scene replaces it.
@@ -966,6 +1129,28 @@ mod tests {
         );
         let frame = FocusFrame::measure(&raster, 1., 0., Some(moved));
         assert!(frame.cells.iter().all(|v| *v == 0) && frame.filters.iter().all(|v| *v == 0));
+    }
+
+    /// Boards of one process can show different pictures at the same tick: the kept focus
+    /// frame of one board's picture is never another's.
+    #[test]
+    fn a_focus_frame_is_kept_for_its_own_picture() {
+        use fujimod_emulator_imaging::frame::Scene;
+        use std::sync::Arc;
+        let bars = Arc::new(Scene::Bars);
+        let grey = Arc::new(Scene::Picture {
+            width: 4,
+            height: 4,
+            rgb: vec![118; 4 * 4 * 3],
+        });
+        let at = |scene: Option<&Arc<Scene>>| {
+            let frame = FocusFrame::at(7, 1., None, scene, None).unwrap();
+            (frame.cells, frame.levels)
+        };
+        let shown = at(Some(&bars));
+        assert_ne!(at(Some(&grey)), shown);
+        assert_eq!(at(Some(&bars)), shown);
+        assert_ne!(at(None), shown);
     }
 
     #[test]

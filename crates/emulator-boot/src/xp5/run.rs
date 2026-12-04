@@ -141,6 +141,11 @@ pub struct Run {
     pub mods: Vec<String>,
     /// Scene file replacing the configuration's scene.
     pub scene: Option<PathBuf>,
+    /// What the camera sees from its start: its picture, brightness and focus. Empty: the
+    /// flat stand-in, at the reference brightness, in focus everywhere.
+    pub scene_start: Vec<fujimod_emulator_session::SceneChange>,
+    /// Changes to what the camera sees at guest milliseconds after the start.
+    pub scene_changes: Vec<(u64, fujimod_emulator_session::SceneChange)>,
     /// Instructions per scheduler turn, replacing the configuration's.
     pub quantum: Option<usize>,
     /// Stop after this much guest time.
@@ -189,6 +194,8 @@ impl Run {
             patch_file: None,
             mods: Vec::new(),
             scene: None,
+            scene_start: Vec::new(),
+            scene_changes: Vec::new(),
             quantum: None,
             seconds: None,
             instruction_limit: None,
@@ -263,11 +270,13 @@ pub struct RunHost {
     timed_gpio: VecDeque<(u64, u64, (u8, u8, bool))>,
     hdmi_connect_at: Option<u64>,
     timed_pokes: VecDeque<(u64, u64, (u64, u32))>,
+    timed_pictures: VecDeque<(u64, u64, fujimod_emulator_session::SceneChange)>,
     watch_pcs: Vec<u64>,
     watch_writes: Vec<(u64, u64)>,
     watch_after: Option<(u64, u64)>,
     frames: Vec<Frame>,
     latest_frame: Option<Frame>,
+    rec_observer: Option<crate::xp5_rec::Observer>,
     phase: super::phase::PhaseRecorder,
 }
 
@@ -301,6 +310,8 @@ impl RunHost {
             patch_file,
             mods: mod_specs,
             scene,
+            scene_start,
+            scene_changes,
             quantum: quantum_override,
             seconds: limit,
             instruction_limit,
@@ -428,6 +439,9 @@ impl RunHost {
             card_write_back,
         } = facts;
         let inputs = inputs.ok_or("XP5 camera has no physical input handle")?;
+        for change in &scene_start {
+            session.change_scene(change)?;
+        }
         if let Some(snapshot) = snapshot {
             snapshot.restore(&mut session)?;
         }
@@ -523,6 +537,12 @@ impl RunHost {
             .into_iter()
             .map(|(at_ms, write)| (millisecond_tick(at_ms), at_ms, write))
             .collect();
+        let mut pictures = scene_changes;
+        pictures.sort_by_key(|(at_ms, _)| *at_ms);
+        let timed_pictures = pictures
+            .into_iter()
+            .map(|(at_ms, picture)| (millisecond_tick(at_ms), at_ms, picture))
+            .collect();
         if hdmi_connect_at_ms.is_some() && !inputs.has_hdmi_transmitter() {
             return Err("--hdmi-connect-at requires a board with an HDMI transmitter".into());
         }
@@ -535,6 +555,8 @@ impl RunHost {
         let limits =
             crate::host::Limits::new(&session, instruction_limit, limit, ticks_per_second)?
                 .with_wall(wall_seconds);
+        let rec_observer = (!discovery && configuration.reference.rec_readiness.is_some())
+            .then(crate::xp5_rec::Observer::default);
         eprintln!(
             "FUJIMOD XP5 session configuration={configuration_id} firmware={} policy={} quantum={quantum} run={}",
             firmware.id,
@@ -577,11 +599,13 @@ impl RunHost {
             timed_gpio,
             hdmi_connect_at,
             timed_pokes,
+            timed_pictures,
             watch_pcs,
             watch_writes,
             watch_after,
             frames: Vec::new(),
             latest_frame: None,
+            rec_observer,
             phase,
         })
     }
@@ -591,6 +615,7 @@ impl RunHost {
     /// spent, the run was interrupted, or the board went quiescent.
     pub fn step(&mut self) -> Result<bool, String> {
         let Self {
+            configuration,
             session,
             inputs,
             outputs,
@@ -607,9 +632,11 @@ impl RunHost {
             next_wall_status,
             frames,
             latest_frame,
+            rec_observer,
             timed_gpio,
             hdmi_connect_at,
             timed_pokes,
+            timed_pictures,
             watch_pcs,
             watch_writes,
             watch_after,
@@ -648,6 +675,14 @@ impl RunHost {
             poke_word(&session.board, address, value)?;
             eprintln!("FUJIMOD XP5 poke: {address:#x}={value:#x} at {at_ms} ms (tick {now})");
         }
+        while timed_pictures.front().is_some_and(|item| item.0 <= now) {
+            let (_, at_ms, change) = timed_pictures.pop_front().unwrap();
+            session.change_scene(&change)?;
+            eprintln!(
+                "FUJIMOD XP5 scene: {} at {at_ms} ms (tick {now})",
+                change.describe()
+            );
+        }
         if let Some((at, after_ms)) = *watch_after
             && at <= now
         {
@@ -662,6 +697,7 @@ impl RunHost {
             *hdmi_connect_at,
             timed_gpio.front().map(|item| item.0),
             timed_pokes.front().map(|item| item.0),
+            timed_pictures.front().map(|item| item.0),
             watch_after.map(|item| item.0),
             (*policy == ExecutionPolicy::Interactive
                 && *status_every != Duration::ZERO
@@ -676,7 +712,22 @@ impl RunHost {
             println!("{line}");
         }
         print_write_notes(&session.board, *ticks_per_second);
-        for frame in session.board.take_frames() {
+        let window_frames = session.board.take_frames();
+        if !window_frames.is_empty()
+            && let Some(observer) = rec_observer
+            && let Some(readiness) = &configuration.reference.rec_readiness
+            && observer.check(session, readiness).is_ok()
+        {
+            // A fixed-budget run can reach the screen on its last window.
+            // Check the readiness words at the boundary that published it.
+            for frame in &window_frames {
+                observer.frame(frame.output, &frame.rgba);
+            }
+            if observer.note_shooting_screen(session) {
+                *rec_observer = None;
+            }
+        }
+        for frame in window_frames {
             let bank = frame.output;
             let modeled_sequence = frame.sequence;
             *latest_frame = Some(frame.clone());
@@ -881,6 +932,7 @@ impl RunHost {
             "instructions": session.board.instruction_counts(),
             "now": session.board.now(),
             "stop_reason": stop_reason.name(),
+            "run_report": session.board.run_report()?,
             "discovery_callee_stubs": session.board.discovery_callee_stubs(),
             "run_directory": run_directory,
             "state": shared_boot_summary(&state, &session.board, policy),

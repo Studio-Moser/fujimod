@@ -249,6 +249,15 @@ impl<T: Device> Device for Connected<T> {
     fn next_deadline(&self, now: u64) -> Option<u64> {
         self.0.lock().unwrap().next_deadline(now)
     }
+    fn observes_interrupt_controller(&self) -> bool {
+        self.0.lock().unwrap().observes_interrupt_controller()
+    }
+    fn interrupt_controller_accessed(&mut self, now: u64, quiet: &dyn Fn(u32) -> bool) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .interrupt_controller_accessed(now, quiet)
+    }
     fn checkpoint(&self) -> Result<Checkpoint, String> {
         self.0
             .lock()
@@ -292,6 +301,19 @@ pub struct Devices {
     /// Models whose deadline only their own accesses and their own due work
     /// change (X-Processor Pro register blocks).
     private_deadlines: BTreeSet<usize>,
+    /// Models whose deadline reads only state that their own callbacks and
+    /// those of the listed models change (see `DeviceGraph::deadline_inputs`).
+    deadline_inputs: BTreeMap<usize, Vec<usize>>,
+    /// Declared SPI controllers, whose deadline the DMA engines holding
+    /// `serial_links` also change when they start or finish an exchange.
+    serial_controllers: Vec<usize>,
+    serial_drivers: Vec<usize>,
+    /// The GPIO bank and the models that drive its shared pins, whose
+    /// deadline reads the pins' levels and queued input changes. An
+    /// X-Processor Pro peer leaves the bank undeclared.
+    gpio: Option<usize>,
+    pin_peers: Vec<usize>,
+    undeclared_pin_peers: bool,
     /// The declared imaging sensor, for engines that develop its pictures.
     sensor: Option<fujimod_emulator_sensor_input::sensor::Sensor>,
 }
@@ -363,6 +385,7 @@ impl Devices {
             self.windows.push((lo, end, id));
         }
         self.pins = Some(pins);
+        self.gpio = Some(id);
         Ok(())
     }
     pub fn temperature(&mut self, value: i32, ticks: u64) -> Result<(), String> {
@@ -381,6 +404,8 @@ impl Devices {
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.extend(ranges.map(|(a, b)| (a, b, id)));
+        // The conversion tick in its own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn power_spi(
@@ -413,6 +438,7 @@ impl Devices {
         )?
         .with_bank_inputs(bank_inputs)?
         .with_eye_commit(eye_commit);
+        self.pin_peers.push(self.models.len());
         self.spi_input(base, Box::new(part))
     }
 
@@ -428,6 +454,7 @@ impl Devices {
         rtc: Option<fujimod_emulator_xp4_io::rtc::StagedConfig>,
         retained_registers: Vec<u8>,
         alarm: Option<fujimod_emulator_xp4_io::checksum_power_serial::AlarmConfig>,
+        rules: Option<fujimod_emulator_xp4_io::checksum_power_serial::PeerRules>,
     ) -> Result<(), String> {
         let pins = self
             .pins
@@ -446,6 +473,11 @@ impl Devices {
             retained_registers,
             alarm,
         )?;
+        let part = match rules {
+            Some(rules) => part.with_rules(rules)?,
+            None => part,
+        };
+        self.pin_peers.push(self.models.len());
         self.spi_input(base, Box::new(part))
     }
 
@@ -489,6 +521,9 @@ impl Devices {
         self.models.push(Some(Box::new(Connected(model.clone()))));
         self.adc = Some((id, model));
         self.windows.push((base, base + 0x48, id));
+        // Its conversion tick and queued dial edges. The host turns a dial or
+        // sets an input through the model on the stopped board.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
 
@@ -560,6 +595,8 @@ impl Devices {
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.push((base, base + 0x3000, id));
+        // The running job's completion tick, which only the renderer sets.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn lcdc(
@@ -569,6 +606,7 @@ impl Devices {
         irqs: [u32; 2],
         layout: Option<&str>,
         video_layout: Option<&str>,
+        overlay_layout: Option<&str>,
     ) -> Result<(), String> {
         if self
             .windows
@@ -577,18 +615,27 @@ impl Devices {
         {
             return Err("Duplicate XP4 LCDC window".into());
         }
-        let picture = match layout {
-            None => None,
-            Some("abgr8888-straight") => Some(fujimod_framebuffer_xp4::Picture::Abgr8888Straight),
-            _ => return Err("Unsupported XP4 LCDC picture layout".into()),
-        };
-        let video = match video_layout {
-            None => None,
-            Some("yycbcr422") => Some(fujimod_framebuffer_xp4::Video::YyCbCr422),
-            _ => return Err("Unsupported XP4 LCDC video layout".into()),
+        let layouts = fujimod_framebuffer_xp4::Layouts {
+            picture: match layout {
+                None => None,
+                Some("abgr8888-straight") => {
+                    Some(fujimod_framebuffer_xp4::Picture::Abgr8888Straight)
+                }
+                _ => return Err("Unsupported XP4 LCDC picture layout".into()),
+            },
+            overlay: match overlay_layout {
+                None => None,
+                Some("yycbcr422") => Some(fujimod_framebuffer_xp4::Overlay::YyCbCr422),
+                _ => return Err("Unsupported XP4 LCDC overlay layout".into()),
+            },
+            video: match video_layout {
+                None => None,
+                Some("yycbcr422") => Some(fujimod_framebuffer_xp4::Video::YyCbCr422),
+                _ => return Err("Unsupported XP4 LCDC video layout".into()),
+            },
         };
         let model =
-            fujimod_emulator_xp4_display::lcdc::Lcdc::new(base, pixel_ticks, irqs, picture, video)?;
+            fujimod_emulator_xp4_display::lcdc::Lcdc::new(base, pixel_ticks, irqs, layouts)?;
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.push((base, base + 0x604, id));
@@ -639,6 +686,8 @@ impl Devices {
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.push((base, base + 0x1000, id));
+        // The pending command's due tick and the host's own settling clocks.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn sd_clocks(&mut self, words: &[(u64, u64)]) -> Result<(), String> {
@@ -654,6 +703,8 @@ impl Devices {
         self.windows
             .extend(words.iter().map(|&(address, _)| (address, address + 2, id)));
         self.models.push(Some(Box::new(model)));
+        // Settling deadlines are recorded ticks in the model's own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn bank_control(&mut self, addresses: Vec<u64>) -> Result<(), String> {
@@ -712,6 +763,8 @@ impl Devices {
                 .map(|&(a, _)| (a - 0x80, a - 0x80 + 0x100, id)),
         );
         self.models.push(Some(Box::new(model)));
+        // Each word's due tick is the model's own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn register_banks(&mut self, windows: Vec<(u64, u64)>) -> Result<(), String> {
@@ -726,6 +779,8 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // It never has a deadline.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn request_acknowledgment(&mut self, ticks: u64) -> Result<(), String> {
@@ -783,6 +838,9 @@ impl Devices {
         let id = self.models.len();
         self.windows.extend(windows.map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // Its armed channels' expiries and the dial edges the host queues
+        // through the model.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn jpeg_encoder(&mut self, wiring: &crate::definition::JpegEncoder) -> Result<(), String> {
@@ -806,6 +864,8 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // The running job's completion tick in its own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn jpeg_decoder(&mut self, wiring: &crate::definition::JpegDecoder) -> Result<(), String> {
@@ -825,6 +885,8 @@ impl Devices {
         let id = self.models.len();
         self.windows.push((lo, hi, id));
         self.models.push(Some(Box::new(model)));
+        // The running job's completion tick in its own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn still_engine(&mut self, wiring: &crate::definition::StillEngine) -> Result<(), String> {
@@ -905,6 +967,9 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // The running job's completion tick; the sensor it may develop from
+        // does not move it.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn dsp(&mut self, wiring: &crate::definition::Dsp) -> Result<(), String> {
@@ -922,6 +987,8 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // The running command's completion tick.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn face_detector(
@@ -944,6 +1011,8 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // The running job's completion tick in its own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn pl011_uart(&mut self, wiring: &crate::definition::Pl011Uart) -> Result<(), String> {
@@ -979,6 +1048,8 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // The running job's completion tick in its own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn mali_v61(
@@ -1012,6 +1083,8 @@ impl Devices {
         let id = self.models.len();
         self.windows.push((base, base + 4, id));
         self.models.push(Some(Box::new(model)));
+        // It never has a deadline; the host's presence flag does not change that.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn movdc(
@@ -1032,13 +1105,23 @@ impl Devices {
             if packed10 {
                 model = model.accept_packed10();
             }
+            // The output processes the imaging sensor's frames: in a readout whose frame
+            // length is decoded it completes each just after the sensor frame ends.
+            if let Some(sensor) = &self.sensor {
+                let sensor = sensor.clone();
+                model = model.with_frame_source(std::sync::Arc::new(move |after| {
+                    sensor.next_frame_end(after)
+                }));
+            }
             let id = self.models.len();
             self.models.push(Some(Box::new(model)));
             self.windows.push((base, base + 0x10c, id));
+            // Reset and frame deadlines are the model's own recorded ticks.
+            self.deadline_inputs.insert(id, Vec::new());
         }
         Ok(())
     }
-    pub fn imaging(
+    pub(crate) fn imaging(
         &mut self,
         map: (u64, u64, Vec<u32>, Vec<u32>, Vec<u32>, Option<Vec<u32>>),
         timing: (u64, u64, u64, u64),
@@ -1046,7 +1129,9 @@ impl Devices {
         ibuf: Option<(u64, u32, u64, u64, u64, String)>,
         statistics_in_memory: bool,
         frame_start_pulse: Option<u32>,
+        frame_timing: Option<fujimod_emulator_sensor_input::sensor::GeneratorTiming>,
         still_scene: Option<crate::definition::ImagingStillScene>,
+        single_read_descriptor: bool,
     ) -> Result<(), String> {
         use fujimod_emulator_sensor_input::{sensor, slvs};
         let (command_base, receiver_base, normal_irqs, error_irqs, timing_irqs, raw_dma_irqs) = map;
@@ -1089,17 +1174,40 @@ impl Devices {
                 standby: gates.1,
             },
         );
-        let sensor = match still_scene {
+        let sensor = match frame_timing {
+            Some(timing) => sensor.with_generator_timing(timing),
+            None => sensor,
+        };
+        let sensor = match &still_scene {
             Some(scene) => sensor.with_scene_readout(sensor::SceneReadout {
                 scene: fujimod_emulator_imaging::frame::still_scene,
                 optical_black: scene.optical_black,
                 min_lines: scene.min_lines,
+                daylight: scene.sensor_daylight,
+            }),
+            None => sensor,
+        };
+        let sensor = match still_scene
+            .as_ref()
+            .and_then(|s| s.sensor_exposure.as_ref())
+        {
+            Some(law) => sensor.with_exposure_law(sensor::ExposureLaw {
+                gain: law.gain_register,
+                shutter: law.shutter_register,
+                readout: law.readout_register,
+                readout_lines: law.readout_lines.clone(),
+                reference_lines: law.reference_lines,
+                programmed: law.programmed_register,
+                still_relative: f64::from(law.still_permille) / 1000.,
             }),
             None => sensor,
         };
         let shared_sensor = sensor.clone();
-        let command = sensor::Command::new(command_base, sensor.clone(), command_ticks)?
-            .with_retained_words();
+        let mut command = sensor::Command::new(command_base, sensor.clone(), command_ticks)?
+            .with_retained_words_and_channels();
+        if single_read_descriptor {
+            command = command.with_single_read_descriptor();
+        }
         let mut receiver = slvs::Receiver::new(
             sensor,
             slvs::Wiring {
@@ -1108,6 +1216,7 @@ impl Devices {
                 error_irqs,
                 output_channels: if dma.is_some() { vec![0, 1] } else { vec![] },
                 timing_output: true,
+                timing_without_link: true,
                 control: slvs::Control {
                     run_mask: 0x11,
                     run_value: 0,
@@ -1119,9 +1228,10 @@ impl Devices {
             active,
         )?;
         let mut extra: Vec<(u64, u64, Box<dyn Device>)> = vec![];
+        let has_input_buffer = ibuf.is_some();
         if let Some((base, irq, reset, sram, bank_size, scene)) = ibuf {
             use fujimod_emulator_sensor_input::{
-                input_buffer::{InputBuffer, Output, Wiring},
+                input_buffer::{InputBuffer, OpticalBlack, Output, Wiring},
                 statistics::{Planes, Statistics},
             };
             if base != 0xfff70000
@@ -1141,8 +1251,13 @@ impl Devices {
             // sensor exposure, so exposure and white balance follow the
             // picture a capture develops; otherwise the declared uniform
             // statistics scene.
-            if still_scene.is_some() {
-                statistics = statistics.with_sensor_scene(shared_sensor.exposure());
+            if let Some(scene) = &still_scene {
+                statistics = statistics
+                    .with_sensor_scene(shared_sensor.exposure())
+                    .with_sensor_response(scene.sensor_daylight, scene.statistics_cell_samples);
+                if let Some(samples) = scene.still_statistics_cell_samples {
+                    statistics = statistics.with_still_cells(shared_sensor.clone(), samples);
+                }
             } else {
                 statistics.set_scene(
                     &serde_json::from_str(&scene).map_err(|e| format!("statistics scene: {e}"))?,
@@ -1175,6 +1290,21 @@ impl Devices {
                 },
                 Some(statistics.clone()),
             )?;
+            // X-T4 2.12 optical-black statistics blocks (ids 0x10..0x12): windows at
+            // 0x1ac / 0x1b0 + 8i, destinations at 0x274 / 0x278 + 8i.
+            let input = match still_scene.as_ref().and_then(|s| s.optical_black_level) {
+                Some(level) => input.with_optical_black(OpticalBlack {
+                    width: 0x1ac,
+                    height: 0x1b0,
+                    low: 0x274,
+                    high: 0x278,
+                    high_mask: 3,
+                    stride: 8,
+                    blocks: 3,
+                    level: u64::from(level),
+                }),
+                None => input,
+            };
             receiver = receiver.with_input_buffer(input.clone());
             extra.push((base, 0x2ec, Box::new(input)));
             if !statistics_in_memory {
@@ -1185,6 +1315,7 @@ impl Devices {
         // trigger channels 0x280, 0x2c0, 0x300 and 0x340 (setters 0x104d5e0..0x104d8xx: FUN_01dcd514
         // configures a channel, writing 0x40100 to +0x288; FUN_01dcd818 starts and stops it through
         // +0x284 bit 0; FUN_01dcd9d4 reads it back). The sensor command model owns those channels.
+        let extra_count = extra.len();
         for (base, size, model) in [
             (command_base, 0x400, Box::new(command) as Box<dyn Device>),
             (receiver_base, 0x254, Box::new(receiver) as Box<dyn Device>),
@@ -1203,6 +1334,18 @@ impl Devices {
             self.models.push(Some(model));
             self.windows.push((base, base + size, id));
         }
+        // The sensor command model's deadline is its own command and trigger
+        // channel ticks. The receiver's also reads whether the sensor
+        // streams, which only the command model's packets change, and the
+        // input buffer's reads its clocks, which the receiver's frames also
+        // set. The statistics block, when it is its own model, stays
+        // undeclared.
+        let command = self.models.len() - 2 - extra_count;
+        self.deadline_inputs.insert(command, Vec::new());
+        self.deadline_inputs.insert(command + 1, vec![command]);
+        if has_input_buffer {
+            self.deadline_inputs.insert(command + 2, vec![command + 1]);
+        }
         self.sensor = Some(shared_sensor);
         Ok(())
     }
@@ -1212,7 +1355,7 @@ impl Devices {
     /// The models as a device graph, each node named by its model (a second
     /// model of a name takes its node index as a suffix).
     pub fn into_graph(
-        self,
+        mut self,
     ) -> Result<
         (
             fujimod_emulator_devices::graph::DeviceGraph,
@@ -1290,6 +1433,26 @@ impl Devices {
                 (0..count).filter(|&source| source != device).collect(),
             )?;
         }
+        if let Some(gpio) = self.gpio
+            && !self.undeclared_pin_peers
+        {
+            // The pins change in the bank's own callbacks, in its peers'
+            // exchanges (their own accesses, or the DMA engines' transfers
+            // through them) and from the host through the bank.
+            let mut sources: BTreeSet<usize> = self.pin_peers.iter().copied().collect();
+            if !self.pin_peers.is_empty() {
+                sources.extend(&self.serial_drivers);
+            }
+            sources.remove(&gpio);
+            self.deadline_inputs
+                .insert(gpio, sources.into_iter().collect());
+        }
+        for (device, sources) in self.deadline_inputs {
+            graph.deadline_inputs(device, sources)?;
+        }
+        for device in self.serial_controllers {
+            graph.deadline_inputs(device, self.serial_drivers.clone())?;
+        }
         Ok((graph, names))
     }
     pub fn empty() -> Self {
@@ -1305,6 +1468,12 @@ impl Devices {
             carved: Vec::new(),
             serial_links: SerialLinks::default(),
             private_deadlines: BTreeSet::new(),
+            deadline_inputs: BTreeMap::new(),
+            serial_controllers: Vec::new(),
+            serial_drivers: Vec::new(),
+            gpio: None,
+            pin_peers: Vec::new(),
+            undeclared_pin_peers: false,
             sensor: None,
         }
     }
@@ -1324,6 +1493,8 @@ impl Devices {
             fujimod_emulator_devices::keyed_io::KeyedIoGroup::new(base),
         )));
         self.windows.push((base, end, id));
+        // It never has a deadline.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn decompressor(&mut self, base: u64, irq: u32) -> Result<(), String> {
@@ -1343,6 +1514,8 @@ impl Devices {
             fujimod_emulator_devices::lz_osd::Decompressor::new(base, irq, high, None),
         )));
         self.windows.push((base, end, id));
+        // The pending job's due tick in its own state.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     /// The in-body stabilizer controller behind an SPI controller: its input
@@ -1359,6 +1532,7 @@ impl Devices {
             .clone();
         let base = config.base;
         let link = fujimod_emulator_xp4_io::stabilizer_link::StabilizerLink::new(pins, config)?;
+        self.pin_peers.push(self.models.len());
         self.spi_input(base, Box::new(link))
     }
     /// Attach the X-mount lens to its declared SPI and GPIO controllers.
@@ -1372,6 +1546,7 @@ impl Devices {
             .ok_or("The XP4 lens link requires GPIO wiring")?;
         let base = config.base;
         let lens = fujimod_emulator_xp4_io::lens_link::LensLink::new(pins, config)?;
+        self.pin_peers.push(self.models.len());
         self.spi_input(base, Box::new(lens.clone()))?;
         Ok(lens)
     }
@@ -1403,6 +1578,9 @@ impl Devices {
         let id = self.models.len();
         self.models.push(Some(Box::new(Connected(spi))));
         self.windows.push((base, base + 0x28, id));
+        // Only its own accesses and events and the DMA exchanges set the
+        // pending word its deadline reads.
+        self.serial_controllers.push(id);
         Ok(())
     }
     pub fn standalone_dma(
@@ -1430,6 +1608,7 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(a, b)| (a, b, id)));
         self.models.push(Some(Box::new(model)));
+        self.serial_drivers.push(id);
         Ok(())
     }
     pub fn storage(
@@ -1529,6 +1708,15 @@ impl Devices {
             carved: Vec::new(),
             serial_links,
             private_deadlines: BTreeSet::new(),
+            // The controller and the DMA share the flash port: its pending
+            // operation, accepted request and program data. Each one's
+            // deadline reads that port and its own recorded ticks.
+            deadline_inputs: BTreeMap::from([(0, vec![1]), (1, vec![0])]),
+            serial_controllers: Vec::new(),
+            serial_drivers: vec![1],
+            gpio: None,
+            pin_peers: Vec::new(),
+            undeclared_pin_peers: false,
             sensor: None,
         };
         if let Some(pad) = pad {
@@ -1824,6 +2012,7 @@ impl Devices {
             .as_ref()
             .ok_or("The lens requires GPIO wiring")?
             .clone();
+        self.undeclared_pin_peers = true;
         let model = LensPort::new(
             link,
             Profile {
@@ -1858,6 +2047,7 @@ impl Devices {
             .as_ref()
             .ok_or("The shutter requires GPIO wiring")?
             .clone();
+        self.undeclared_pin_peers = true;
         let model = Shutter::new(
             Wiring {
                 mode: shutter.mode,
@@ -1885,6 +2075,7 @@ impl Devices {
             .as_ref()
             .ok_or("Key lines require GPIO wiring")?
             .clone();
+        self.undeclared_pin_peers = true;
         let model =
             fujimod_emulator_xpp::keys::KeyLines::new(&keys.lines, keys.poll_ticks, pins, lines)?;
         self.models.push(Some(Box::new(model)));
@@ -2254,7 +2445,9 @@ mod imaging_admission_tests {
                         None,
                         false,
                         None,
-                        None
+                        None,
+                        None,
+                        false,
                     )
                     .is_err()
             );
@@ -2271,6 +2464,8 @@ mod imaging_admission_tests {
                     false,
                     None,
                     None,
+                    None,
+                    false,
                 )
                 .unwrap();
             assert_eq!(devices.windows.len(), 2);
@@ -2289,7 +2484,9 @@ mod imaging_admission_tests {
                         None,
                         false,
                         Some(line),
-                        None
+                        None,
+                        None,
+                        false,
                     )
                     .is_err(),
                 "line {line}"
@@ -2312,6 +2509,8 @@ mod imaging_admission_tests {
                 false,
                 pulse,
                 None,
+                None,
+                false,
             )
             .unwrap();
         let mut command = devices.models[0].take().unwrap();
@@ -2342,6 +2541,104 @@ mod imaging_admission_tests {
             .filter(|(l, _)| *l == line)
             .map(|(_, level)| *level)
             .collect()
+    }
+    /// Ticks at which `line` rises while the sensor streams, after the timing
+    /// generator is programmed for frames of 20 lines of 10 clocks, one sensor
+    /// command list writes `registers` (register 0 = 0 takes it out of
+    /// standby) and the receiver's link runs, with the stand-in period 100.
+    fn frame_starts(
+        timing: Option<fujimod_emulator_sensor_input::sensor::GeneratorTiming>,
+        registers: &[(u16, u8)],
+    ) -> Vec<u64> {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        let mut devices = Devices::empty();
+        devices
+            .imaging(
+                map(None),
+                (100, 50, 10, 8),
+                (Some((0x59, 4)), Some((0, 1))),
+                None,
+                false,
+                Some(101),
+                timing,
+                None,
+                false,
+            )
+            .unwrap();
+        let mut command = devices.models[0].take().unwrap();
+        let mut receiver = devices.models[1].take().unwrap();
+        let packets: Vec<u8> = [(0u16, 0u8)]
+            .iter()
+            .chain(registers)
+            .flat_map(|&(r, v)| [0x81, (r >> 8) as u8, r as u8, v, 0, 0, 0, 0])
+            .collect();
+        let count = packets.len() as u64 / 8;
+        let mut host = RecordingHost {
+            ram: packets,
+            ram_base: 0x1000,
+            ..Default::default()
+        };
+        for (offset, value) in [
+            (0x194, 0x2_0014),
+            (0x198, 0x1b_000a),
+            (0x210, 0x1000),
+            (0x208, 0x10400 | count),
+            (0x218, 8),
+            (0x204, 1),
+        ] {
+            command.write(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                0xfff6c000 + offset,
+                4,
+                value,
+            );
+        }
+        // Each packet completes `command_ticks` (10) after the one before it.
+        host.now = 10 * count;
+        command.read(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c204, 4);
+        receiver.write(&mut Cx::new(&mut host, 0, 0, 0), 0xfff69000, 4, 0);
+        let mut starts = Vec::new();
+        for _ in 0..40 {
+            host.now += 10;
+            let before = host.irqs.len();
+            receiver.read(&mut Cx::new(&mut host, 0, 0, 0), 0xfff69000, 4);
+            if host.irqs[before..].contains(&(101, true)) {
+                starts.push(host.now);
+            }
+        }
+        starts
+    }
+    #[test]
+    fn a_declared_readout_frame_lasts_its_programmed_frame_length() {
+        use fujimod_emulator_sensor_input::sensor::GeneratorTiming;
+        // One tick a clock.
+        let timing = Some(GeneratorTiming {
+            readout: 0,
+            shutter: 0x18,
+            clock_hz: 1,
+            ticks_per_second: 1,
+        });
+        // Readout 0 with a shutter line of 18: the generator's 20 lines of 10 clocks.
+        let declared = frame_starts(timing, &[(0x01, 0), (0x18, 18), (0x19, 0)]);
+        assert!(declared.len() >= 2, "{declared:?}");
+        assert!(
+            declared.windows(2).all(|w| w[1] - w[0] == 200),
+            "{declared:?}"
+        );
+        // Another readout keeps the stand-in period.
+        let other = frame_starts(timing, &[(0x01, 5), (0x18, 18), (0x19, 0)]);
+        assert!(other.windows(2).all(|w| w[1] - w[0] == 100), "{other:?}");
+        assert!(other.len() > declared.len());
+        // So does the still read-out (shutter line 1) of the timed readout.
+        assert_eq!(
+            frame_starts(timing, &[(0x01, 0), (0x18, 1), (0x19, 0)]),
+            other
+        );
+        // Undeclared, the generator is not read.
+        assert_eq!(
+            frame_starts(None, &[(0x01, 0), (0x18, 18), (0x19, 0)]),
+            other
+        );
     }
     #[test]
     fn a_declared_frame_start_pulse_is_an_edge_at_every_frame_start() {

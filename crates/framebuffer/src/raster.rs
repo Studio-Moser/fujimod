@@ -1,4 +1,4 @@
-//! Linear DMA planes, Q12 sampling and straight-alpha pixel composition.
+//! Linear DMA planes, Q12 sampling and pixel composition.
 //! A register model must explicitly select a transport and its geometry.
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +45,13 @@ impl PixelOrder {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Alpha {
+    #[default]
+    Straight,
+    Premultiplied,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plane {
     pub address: u64,
@@ -60,6 +67,10 @@ pub struct Plane {
     pub work_width: u32,
     pub work_height: u32,
     pub order: PixelOrder,
+    pub alpha: Alpha,
+    /// One alpha for the whole plane, applied on top of each pixel's own
+    /// alpha. 255 leaves the pixels' alpha unchanged.
+    pub plane_alpha: u8,
 }
 /// Rows captured at the existing scanout phase, before any host composition.
 #[derive(PartialEq)]
@@ -71,6 +82,17 @@ pub struct Snapshot {
 impl Snapshot {
     fn rows(&self) -> impl Iterator<Item = &[u8]> {
         self.pixels.chunks_exact(self.row_bytes.max(1))
+    }
+    /// Whether both snapshots compose to the same pixels: the same geometry,
+    /// format and captured bytes, wherever in memory the rows were read.
+    pub fn composes_like(&self, other: &Self) -> bool {
+        let unplaced = |s: &Self| Plane {
+            address: 0,
+            ..s.plane
+        };
+        unplaced(self) == unplaced(other)
+            && self.row_bytes == other.row_bytes
+            && self.pixels == other.pixels
     }
 }
 pub fn capture(
@@ -200,6 +222,92 @@ pub fn capture_into(
         pixels,
     })
 }
+#[inline(always)]
+fn div255(n: u32) -> u8 {
+    // Bit-exact for every n in 0..=65534 (max blended numerator here is 255*255+127 = 65152).
+    ((n + 1 + (n >> 8)) >> 8) as u8
+}
+
+#[inline(always)]
+fn unpack_rgba<const ORDER: u8>(b: [u8; 4]) -> [u8; 4] {
+    match ORDER {
+        0 => [b[0], b[1], b[2], b[3]], // Rgba
+        1 => [b[2], b[1], b[0], b[3]], // Bgra
+        2 => [b[1], b[2], b[3], b[0]], // Argb
+        _ => [b[3], b[2], b[1], b[0]], // Abgr
+    }
+}
+
+#[inline(always)]
+fn blend_pixel<const ORDER: u8, const PREMUL: bool>(src: [u8; 4], out: &mut [u8; 4]) {
+    let color = unpack_rgba::<ORDER>(src);
+    let alpha = color[3];
+    if !PREMUL {
+        if alpha == 0 {
+            out[3] = 255;
+        } else if alpha == 255 {
+            *out = color;
+        } else {
+            let a = u32::from(alpha);
+            let inv = 255 - a;
+            out[0] = div255(u32::from(color[0]) * a + u32::from(out[0]) * inv + 127);
+            out[1] = div255(u32::from(color[1]) * a + u32::from(out[1]) * inv + 127);
+            out[2] = div255(u32::from(color[2]) * a + u32::from(out[2]) * inv + 127);
+            out[3] = 255;
+        }
+    } else if alpha != 0 {
+        if alpha == 255 {
+            *out = [color[0], color[1], color[2], 255];
+        } else {
+            let inv = 255 - u32::from(alpha);
+            out[0] = color[0].saturating_add(div255(u32::from(out[0]) * inv));
+            out[1] = color[1].saturating_add(div255(u32::from(out[1]) * inv));
+            out[2] = color[2].saturating_add(div255(u32::from(out[2]) * inv));
+            out[3] = 255;
+        }
+    }
+}
+
+const OPAQUE_ALPHA_4PX: u128 =
+    u128::from_ne_bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+
+fn composite_unscaled_rgb<const ORDER: u8, const PREMUL: bool>(
+    s: &Snapshot,
+    width: usize,
+    work_x: usize,
+    work_y: usize,
+    shown: usize,
+    rgba: &mut [u8],
+) {
+    let output_rows = rgba.chunks_exact_mut(width * 4).skip(work_y);
+    let output_span = work_x * 4..(work_x + shown) * 4;
+    let src_bytes = shown * 4;
+    for (row, output) in s.rows().zip(output_rows) {
+        let (src_blocks, src_rem) = row[..src_bytes].as_chunks::<16>();
+        let (dst_blocks, dst_rem) = output[output_span.clone()].as_chunks_mut::<16>();
+        for (src16, dst16) in src_blocks.iter().zip(dst_blocks) {
+            if u128::from_ne_bytes(*src16) == 0 {
+                if !PREMUL {
+                    let v = u128::from_ne_bytes(*dst16) | OPAQUE_ALPHA_4PX;
+                    *dst16 = v.to_ne_bytes();
+                }
+                continue;
+            }
+            let (s4, _) = src16.as_chunks::<4>();
+            let (d4, _) = dst16.as_chunks_mut::<4>();
+            blend_pixel::<ORDER, PREMUL>(s4[0], &mut d4[0]);
+            blend_pixel::<ORDER, PREMUL>(s4[1], &mut d4[1]);
+            blend_pixel::<ORDER, PREMUL>(s4[2], &mut d4[2]);
+            blend_pixel::<ORDER, PREMUL>(s4[3], &mut d4[3]);
+        }
+        let (src_tail, _) = src_rem.as_chunks::<4>();
+        let (dst_tail, _) = dst_rem.as_chunks_mut::<4>();
+        for (&src, dst) in src_tail.iter().zip(dst_tail) {
+            blend_pixel::<ORDER, PREMUL>(src, dst);
+        }
+    }
+}
+
 /// Same nearest-neighbor pixels, alpha law and row order as live scanout.
 pub fn composite_snapshot(
     s: &Snapshot,
@@ -214,6 +322,7 @@ pub fn composite_snapshot(
     let yuv = matches!(p.order, PixelOrder::YyCbCr | PixelOrder::Nv12 { .. });
     let shown_width = p.work_width.min(width) as usize;
     if yuv
+        && p.plane_alpha == 255
         && p.sampling.is_none_or(|q| q[0] == 4096)
         && p.source_x == 0
         && p.work_x == 0
@@ -239,9 +348,24 @@ pub fn composite_snapshot(
                     .iter()
                     .zip(output.as_chunks_mut::<8>().0)
                 {
-                    let [left, right, cb, cr] = *pair;
-                    pixels[..4].copy_from_slice(&p.order.rgba(&[left, cb, cr, 0]));
-                    pixels[4..].copy_from_slice(&p.order.rgba(&[right, cb, cr, 0]));
+                    let [left, right, cb_u8, cr_u8] = *pair;
+                    let cb = i32::from(cb_u8) - 128;
+                    let cr = i32::from(cr_u8) - 128;
+                    let r_off = 409 * cr + 128;
+                    let g_off = -100 * cb - 208 * cr + 128;
+                    let b_off = 516 * cb + 128;
+                    let y0 = (i32::from(left) - 16).max(0) * 298;
+                    let y1 = (i32::from(right) - 16).max(0) * 298;
+                    *pixels = [
+                        ((y0 + r_off) >> 8).clamp(0, 255) as u8,
+                        ((y0 + g_off) >> 8).clamp(0, 255) as u8,
+                        ((y0 + b_off) >> 8).clamp(0, 255) as u8,
+                        255,
+                        ((y1 + r_off) >> 8).clamp(0, 255) as u8,
+                        ((y1 + g_off) >> 8).clamp(0, 255) as u8,
+                        ((y1 + b_off) >> 8).clamp(0, 255) as u8,
+                        255,
+                    ];
                 }
             }
             previous = Some((row, output));
@@ -250,6 +374,46 @@ pub fn composite_snapshot(
     }
     let end = p.work_x.saturating_add(p.work_width).min(width);
     if s.pixels.is_empty() || p.work_x >= end {
+        return Ok(());
+    }
+    // The unscaled fast path blends as `blend` does for an opaque plane; a
+    // plane-wide alpha (`plane_alpha`) takes the general path below.
+    if !yuv
+        && p.plane_alpha == 255
+        && p.sampling.is_none_or(|q| q[0] == 4096)
+        && p.source_width == p.work_width
+    {
+        let shown = (end - p.work_x) as usize;
+        let wx = p.work_x as usize;
+        let wy = p.work_y as usize;
+        let w = width as usize;
+        match (p.order, p.alpha) {
+            (PixelOrder::Rgba, Alpha::Straight) => {
+                composite_unscaled_rgb::<0, false>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Rgba, Alpha::Premultiplied) => {
+                composite_unscaled_rgb::<0, true>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Bgra, Alpha::Straight) => {
+                composite_unscaled_rgb::<1, false>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Bgra, Alpha::Premultiplied) => {
+                composite_unscaled_rgb::<1, true>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Argb, Alpha::Straight) => {
+                composite_unscaled_rgb::<2, false>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Argb, Alpha::Premultiplied) => {
+                composite_unscaled_rgb::<2, true>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Abgr, Alpha::Straight) => {
+                composite_unscaled_rgb::<3, false>(s, w, wx, wy, shown, rgba)
+            }
+            (PixelOrder::Abgr, Alpha::Premultiplied) => {
+                composite_unscaled_rgb::<3, true>(s, w, wx, wy, shown, rgba)
+            }
+            _ => unreachable!(),
+        }
         return Ok(());
     }
     // Horizontal sampling is invariant across every captured row. Retain the
@@ -272,31 +436,56 @@ pub fn composite_snapshot(
         if yuv {
             for (&column, out) in columns.iter().zip(pixels) {
                 let pair = (column & !1) * 2;
-                *out = p
+                let color = p
                     .order
                     .rgba(&[row[pair + (column & 1)], row[pair + 2], row[pair + 3]]);
+                if p.plane_alpha == 255 {
+                    *out = color;
+                } else {
+                    blend(out, color, Alpha::Straight, p.plane_alpha);
+                }
             }
         } else {
             for (&column, out) in columns.iter().zip(pixels) {
                 let offset = column * 4;
-                let color = p.order.rgba(&row[offset..offset + 4]);
-                match color[3] {
-                    255 => *out = color,
-                    0 => out[3] = 255,
-                    alpha => {
-                        let a = u32::from(alpha);
-                        for n in 0..3 {
-                            out[n] =
-                                ((u32::from(color[n]) * a + u32::from(out[n]) * (255 - a) + 127)
-                                    / 255) as u8;
-                        }
-                        out[3] = 255;
-                    }
-                }
+                blend(
+                    out,
+                    p.order.rgba(&row[offset..offset + 4]),
+                    p.alpha,
+                    p.plane_alpha,
+                );
             }
         }
     }
     Ok(())
+}
+/// Over the canvas, with the plane's alpha applied on top of the pixel's
+/// own. The result is opaque.
+fn blend(out: &mut [u8; 4], color: [u8; 4], mode: Alpha, plane_alpha: u8) {
+    let scale = |value: u8| ((u32::from(value) * u32::from(plane_alpha) + 127) / 255) as u8;
+    match (mode, scale(color[3])) {
+        (Alpha::Straight, 255) => *out = [color[0], color[1], color[2], 255],
+        (Alpha::Straight, 0) => out[3] = 255,
+        (Alpha::Straight, alpha) => {
+            let a = u32::from(alpha);
+            for n in 0..3 {
+                out[n] =
+                    ((u32::from(color[n]) * a + u32::from(out[n]) * (255 - a) + 127) / 255) as u8;
+            }
+            out[3] = 255;
+        }
+        // Premultiplied: zero alpha leaves the canvas untouched, and the
+        // color is added over the attenuated background once.
+        (Alpha::Premultiplied, 0) => {}
+        (Alpha::Premultiplied, alpha) => {
+            let a = u32::from(alpha);
+            for n in 0..3 {
+                let background = u32::from(out[n]) * (255 - a) / 255;
+                out[n] = (u32::from(scale(color[n])) + background).min(255) as u8;
+            }
+            out[3] = 255;
+        }
+    }
 }
 pub fn composite(
     read: impl FnMut(u64, usize) -> Result<Vec<u8>, String>,
@@ -327,6 +516,8 @@ mod tests {
             work_width: 7,
             work_height: 1,
             order: PixelOrder::Abgr,
+            alpha: Alpha::Straight,
+            plane_alpha: 255,
         };
         let source = [
             [0, 0, 0, 0],
@@ -363,6 +554,36 @@ mod tests {
     }
 
     #[test]
+    fn premultiplied_osd_is_transparent_at_zero_alpha_and_blends_once() {
+        let plane = Plane {
+            address: 0,
+            stride: 4,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            sampling: None,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1,
+            work_height: 1,
+            order: PixelOrder::Abgr,
+            alpha: Alpha::Premultiplied,
+            plane_alpha: 255,
+        };
+        for (source, background, expected) in [
+            ([0, 3, 2, 1], [20, 100, 200, 10], [20, 100, 200, 10]),
+            ([0x80, 64, 64, 64], [20, 100, 200, 255], [73, 113, 163, 255]),
+            ([255, 3, 2, 1], [20, 100, 200, 255], [1, 2, 3, 255]),
+            ([32, 3, 2, 255], [20, 100, 200, 255], [255, 89, 177, 255]),
+        ] {
+            let mut pixel = background;
+            composite(|_, _| Ok(source.to_vec()), plane, 1, 1, &mut pixel).unwrap();
+            assert_eq!(pixel, expected, "source ABGR: {source:?}");
+        }
+    }
+
+    #[test]
     fn unscaled_opaque_yuv_matches_identity_sampling_with_clipping() {
         let rows = [
             [8, 235, 190, 64, 82, 120, 15, 218],
@@ -382,6 +603,8 @@ mod tests {
             work_width: 4,
             work_height: 3,
             order: PixelOrder::YyCbCr,
+            alpha: Alpha::Straight,
+            plane_alpha: 255,
         };
         let read = |at: u64, bytes: usize| Ok(rows.as_flattened()[at as usize..][..bytes].to_vec());
         for (width, height) in [(2, 2), (3, 2), (4, 3), (6, 4)] {
@@ -414,6 +637,8 @@ mod tests {
             work_width: 1,
             work_height: 2,
             order: PixelOrder::Bgra,
+            alpha: Alpha::Straight,
+            plane_alpha: 255,
         };
         let pixels = [0, 0, 0, 0, 15, 30, 90, 255, 45, 120, 60, 128];
         let read = |at: u64, out: &mut [u8]| {
@@ -448,5 +673,97 @@ mod tests {
         let mut rgba = [10, 20, 30, 0, 30, 40, 50, 0];
         composite_snapshot(&captured, 1, 2, &mut rgba).unwrap();
         assert_eq!(rgba, [90, 30, 15, 255, 45, 80, 47, 255]);
+    }
+
+    #[test]
+    fn snapshots_compose_alike_wherever_their_rows_were_read() {
+        let plane = Plane {
+            address: 0,
+            stride: 4,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            sampling: None,
+            work_x: 0,
+            work_y: 0,
+            work_width: 1,
+            work_height: 1,
+            order: PixelOrder::Bgra,
+            alpha: Alpha::Straight,
+            plane_alpha: 255,
+        };
+        let memory = [15, 30, 90, 255, 15, 30, 90, 255, 15, 30, 91, 255];
+        let at = |address| {
+            let plane = Plane { address, ..plane };
+            capture_into(
+                |at, out| {
+                    out.copy_from_slice(&memory[at as usize..][..out.len()]);
+                    Ok(())
+                },
+                plane,
+                1,
+                1,
+            )
+            .unwrap()
+        };
+        assert!(at(0) != at(4));
+        assert!(at(0).composes_like(&at(4)));
+        assert!(!at(4).composes_like(&at(8)));
+        let other_order = Snapshot {
+            plane: Plane {
+                order: PixelOrder::Rgba,
+                ..at(0).plane
+            },
+            ..at(0)
+        };
+        assert!(!at(0).composes_like(&other_order));
+    }
+
+    #[test]
+    fn plane_alpha_blends_opaque_pixels_and_scales_pixel_alpha() {
+        // A white 4:2:2 pair, and a red A,B,G,R pixel with alpha 128.
+        let white = [235, 235, 128, 128];
+        let plane = |order, plane_alpha| Plane {
+            address: 0,
+            stride: 8,
+            source_x: 0,
+            source_y: 0,
+            source_width: 2,
+            source_height: 1,
+            sampling: None,
+            work_x: 0,
+            work_y: 0,
+            work_width: 2,
+            work_height: 1,
+            order,
+            alpha: Alpha::Straight,
+            plane_alpha,
+        };
+        let blend = |order, alpha, bytes: [u8; 4]| {
+            let mut rgba = [0, 0, 0, 255].repeat(2);
+            let read = |_: u64, n: usize| Ok(bytes.repeat(2)[..n].to_vec());
+            composite(read, plane(order, alpha), 2, 1, &mut rgba).unwrap();
+            rgba
+        };
+        assert_eq!(
+            blend(PixelOrder::YyCbCr, 255, white)[..4],
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            blend(PixelOrder::YyCbCr, 128, white)[..4],
+            [128, 128, 128, 255]
+        );
+        assert_eq!(blend(PixelOrder::YyCbCr, 0, white)[..4], [0, 0, 0, 255]);
+        let red = [128, 0, 0, 255];
+        assert_eq!(blend(PixelOrder::Abgr, 255, red)[..4], [128, 0, 0, 255]);
+        assert_eq!(blend(PixelOrder::Abgr, 128, red)[..4], [64, 0, 0, 255]);
+    }
+
+    #[test]
+    fn div255_is_bit_exact_for_all_blended_numerators() {
+        for n in 0u32..=65534 {
+            assert_eq!(div255(n), (n / 255) as u8, "mismatch at {n}");
+        }
     }
 }

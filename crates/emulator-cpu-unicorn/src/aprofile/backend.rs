@@ -208,6 +208,20 @@ impl Cpu for Core {
     fn set_armv7a_owner_exclusives(&self, on: bool) -> Result<(), String> {
         self.set_owner_exclusives(on)
     }
+    fn set_armv7a_configuration_base(&self, base: u32) -> bool {
+        if !self.execution.a32 {
+            return false;
+        }
+        self.execution.configuration_base.set(Some(base));
+        true
+    }
+    fn set_armv7a_send_events(&self, events: std::sync::Arc<armv7a::SendEvents>) -> bool {
+        if !self.execution.a32 {
+            return false;
+        }
+        self.execution.send_events.replace(Some(events));
+        true
+    }
     fn select_armv7a_affinity_policy(&self, policy: ExecutionPolicy) -> Result<(), String> {
         let e = &self.execution;
         if e.board_mpidr.get() {
@@ -724,7 +738,9 @@ impl Cpu for Core {
             Hook::Synchronization { .. } if e.pause_requested.is_some() => None,
             _ => Some(unsafe { e.cpu.install_hook(hook)? }),
         };
-        e.index.borrow_mut().insert(key, hook);
+        if indexed(hook) {
+            e.index.borrow_mut().insert(key, hook);
+        }
         e.observers
             .borrow_mut()
             .insert(key, Observer { hook, native });
@@ -748,7 +764,9 @@ impl Cpu for Core {
         } else {
             e.cpu.invalidate_code(None)?;
         }
-        e.index.borrow_mut().remove(hook.key, observer.hook);
+        if indexed(observer.hook) {
+            e.index.borrow_mut().remove(hook.key, observer.hook);
+        }
         Ok(())
     }
     unsafe fn translation_hooks(&self, _hooks: Option<TranslationHooks>) -> Result<(), String> {
@@ -822,4 +840,12 @@ impl Cpu for Core {
         }
         Ok(counters)
     }
+}
+
+/// Execution consults its memory observers only to ask whether any read is
+/// observed, and the engine dispatches stores to them itself. A store-only
+/// observer covers every span of the index, so keeping it out spares each
+/// install and removal a walk over them all.
+fn indexed(hook: Hook) -> bool {
+    !matches!(hook, Hook::Memory { read: false, .. })
 }

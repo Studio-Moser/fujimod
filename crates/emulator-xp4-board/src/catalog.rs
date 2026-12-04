@@ -279,6 +279,9 @@ impl Catalog {
             .or_else(|| self.body["dram_bytes"].as_u64())
             .ok_or("neither the body nor the firmware declares a DRAM size")?;
         out.insert("ram_size".into(), json!(ram));
+        if let Some(bus) = self.firmware["dram_address_space"]["bus_limit_bytes"].as_u64() {
+            out.insert("bus_dram_limit".into(), json!(bus));
+        }
         let mut labels = self.firmware["installation"]["entry_labels"]
             .as_object()
             .into_iter()
@@ -351,6 +354,43 @@ impl Catalog {
         if self.device("gpio").is_some() {
             out.insert("gpio".into(), board["gpio_input"]["levels"].clone());
         }
+        if let Some(shutter) = board["shutter"].as_object() {
+            let mut wiring = shutter.clone();
+            wiring.remove("basis");
+            out.insert("xpp_shutter".into(), Value::Object(wiring));
+        }
+        if let Some(buses) = board["byte_i2c_inputs"].as_object() {
+            let controllers = buses
+                .iter()
+                .map(|(bus, input)| {
+                    let block = self.block(&format!("byte-i2c-{bus}"))?;
+                    if block.device["model"] != "byte_i2c" {
+                        return Err(format!("{} is not a byte I2C controller", block.id()));
+                    }
+                    let irq = block
+                        .interrupt(None)
+                        .ok_or_else(|| format!("{} has no interrupt line", block.id()))?;
+                    let peer = match input["touch_chip"].as_object() {
+                        Some(touch) => {
+                            let mut profile = touch.clone();
+                            profile.remove("basis");
+                            json!({"Touch": profile})
+                        }
+                        None => json!("Empty"),
+                    };
+                    Ok(json!({
+                        "base": block.base(),
+                        "irq": irq,
+                        "profile": {
+                            "reset": {"ccr": 0, "adr": 0, "csr": 0, "fsr": 0},
+                            "byte_ticks": block.number("byte_ticks")?,
+                        },
+                        "peer": peer,
+                    }))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            out.insert("byte_i2c".into(), json!(controllers));
+        }
         if let Some(lens) = &self.xp4_lens_link {
             out.insert("xp4_lens_link".into(), json!(lens));
         }
@@ -420,6 +460,13 @@ impl Catalog {
                         "checksum_power_alarm".into(),
                         json!({"enable": alarm["enable"], "seconds": alarm["seconds"]}),
                     );
+                }
+                if let Some(rules) = power.get("rules") {
+                    let mut rules = rules.clone();
+                    if let Some(rules) = rules.as_object_mut() {
+                        rules.remove("basis");
+                    }
+                    out.insert("checksum_power_rules".into(), rules);
                 }
             } else {
                 plain.push(json!([block.base(), high]));
@@ -518,6 +565,20 @@ impl Catalog {
                     buffer
                 ]),
             );
+            // The sensor pulses its frame start line at every frame start,
+            // with no enable or status word.
+            match lines(command, "frame-start").as_slice() {
+                [] => {}
+                [line] => {
+                    out.insert("imaging_frame_start_pulse".into(), line.clone());
+                }
+                more => {
+                    return Err(format!(
+                        "the sensor command block declares {} frame start lines",
+                        more.len()
+                    ));
+                }
+            }
         }
         let usb_input = &board["usb_input"];
         if let Some(usb) = self.device("usb").filter(|_| usb_input.is_object()) {
@@ -540,18 +601,44 @@ impl Catalog {
         if let Some(channels) = board["xp4_storage_dma_linked"]["channels"].as_array() {
             out.insert("storage_dma_linked".into(), json!(channels));
         }
-        let audio = &board["xp4_storage_dma_audio"];
-        if audio.is_object() {
-            let hz = self.soc["clocks"]
+        let cpu_tick = || {
+            self.soc["clocks"]
                 .as_array()
                 .and_then(|clocks| clocks.iter().find(|c| c["id"] == "cpu-tick"))
                 .and_then(|c| c["frequency_hz"].as_u64())
+        };
+        let audio = &board["xp4_storage_dma_audio"];
+        if audio.is_object() {
+            let hz = cpu_tick()
                 .ok_or("XP4 storage DMA audio needs the processor's cpu-tick frequency")?;
             out.insert(
                 "storage_dma_audio".into(),
                 json!({"channels": audio["channels"], "bytes_per_second": audio["bytes_per_second"],
                 "ticks_per_second": hz, "irq_at_end": audio["irq_at_end"]}),
             );
+        }
+        let timing = &board["xp4_sensor_frame_timing"];
+        if timing.is_object() {
+            let hz = cpu_tick()
+                .ok_or("XP4 sensor frame timing needs the processor's cpu-tick frequency")?;
+            out.insert(
+                "imaging_frame_timing".into(),
+                json!({"readout": timing["readout"], "shutter_register": timing["shutter_register"],
+                "clock_hz": timing["clock_hz"], "ticks_per_second": hz}),
+            );
+        }
+        let video = &board["xp4_video"];
+        if video.is_object() {
+            let mut unit = json!({"base": video["base"], "irq": video["irq"],
+                "ticks": video["ticks"], "queues": video["queues"],
+                "go_state_change": true, "stop_state_change": true});
+            // Stand-in pictures: a 3840 x 2160 level 5.1 H.264 stream, or fixed H.265 NAL units.
+            match video["encoder"].as_str() {
+                Some("h264") => unit["h264"] = json!({"width": 3840, "height": 2160, "level": 51}),
+                Some("h265") => unit["h265"] = json!(true),
+                _ => return Err("XP4 video unit needs an encoder".into()),
+            }
+            out.insert("mali_v61".into(), unit);
         }
         if let Some(dials) = board["countdown_dials"]["dials"].as_array() {
             out.insert("countdown_dials".into(), json!(dials.iter().map(|d| json!({"name": d["control"],
@@ -620,7 +707,11 @@ impl Catalog {
     /// card leaves its window to register storage.
     pub fn builds(&self, block: Block<'_>) -> bool {
         match block.device["model"].as_str() {
-            None | Some("register_storage" | "byte_i2c") => false,
+            None | Some("register_storage") => false,
+            Some("byte_i2c") => block
+                .id()
+                .strip_prefix("byte-i2c-")
+                .is_some_and(|bus| self.board["byte_i2c_inputs"].get(bus).is_some()),
             Some("sd_host") => self.sd_card_hosts().contains(&block.base()),
             Some(_) => true,
         }
@@ -729,7 +820,9 @@ impl Catalog {
                         .cloned()
                         .unwrap_or(Value::Null),
                 );
-                row.push(b.device.get("video_layout").cloned().unwrap_or(Value::Null));
+                for layout in ["video_layout", "overlay_layout"] {
+                    row.push(b.device.get(layout).cloned().unwrap_or(Value::Null));
+                }
                 Ok(Value::Array(row))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -857,11 +950,20 @@ impl Catalog {
         let declared = &self.board["xp4_still_develop"];
         let develop = declared.is_object() && fujimod_emulator_imaging::frame::still_path_real();
         if develop {
-            out.insert(
-                "imaging_still_scene".into(),
-                json!({"optical_black": declared["optical_black"],
-                "min_lines": declared["min_lines"]}),
-            );
+            let mut scene = json!({"optical_black": declared["optical_black"],
+                "min_lines": declared["min_lines"]});
+            for key in [
+                "sensor_daylight",
+                "statistics_cell_samples",
+                "still_statistics_cell_samples",
+                "sensor_exposure",
+                "optical_black_level",
+            ] {
+                if !declared[key].is_null() {
+                    scene[key] = declared[key].clone();
+                }
+            }
+            out.insert("imaging_still_scene".into(), scene);
         }
         let engines = self
             .with_device("still_engine")
@@ -1116,6 +1218,7 @@ fn xp4_lens_link(selection: &ResolvedSelection) -> Result<Option<lens_link::Conf
         lens: preset.clone(),
         mounted: mount.mounted,
         miso_high: mount.miso_high,
+        supply_data_only: mount.supply_data_only,
     }))
 }
 
@@ -1171,10 +1274,18 @@ mod tests {
 
     /// Full-boot XP4 configurations that cannot build a board yet, and why.
     /// Each must still fail, so a fix also removes its entry here.
-    const INCOMPLETE: [(&str, &str); 1] = [(
-        "x100v-301-handoff",
-        "XP4 SPI controller and explicit MISO input must be selected together",
-    )];
+    const INCOMPLETE: [(&str, &str); 2] = [
+        (
+            "x100v-301-handoff",
+            "XP4 SPI controller and explicit MISO input must be selected together",
+        ),
+        // The X-Pro3 2.00 discovery run: its ADC's external inputs are not
+        // located yet.
+        (
+            "xpro3-200",
+            "XP4 ADC controller requires its explicit external inputs",
+        ),
+    ];
 
     /// Every bundled full-boot run configuration of an XP4 body, except
     /// the incomplete ones, which are checked to fail as recorded.
@@ -1227,6 +1338,20 @@ mod tests {
                 .iter()
                 .any(|&(lo, hi)| lo <= words[0] && hi >= words[2] + 4)
         );
+    }
+
+    #[test]
+    fn native_board_uses_declared_shutter_and_touch_bus() {
+        let mut catalog = xt3();
+        let xt2 = ResolvedConfiguration::bundled("xt2-441").unwrap();
+        catalog.board["shutter"] =
+            serde_json::to_value(xt2.hardware_inputs().unwrap().shutter.as_ref().unwrap()).unwrap();
+        let fields = catalog.body_fields().unwrap();
+        assert_eq!(fields["xpp_shutter"]["sensors"], json!([[0, 3], [10, 2]]));
+        assert_eq!(fields["byte_i2c"][0]["base"], json!(0xfff3_f000u64));
+        assert_eq!(fields["byte_i2c"][0]["peer"]["Touch"]["address"], json!(85));
+        assert!(catalog.builds(catalog.block("byte-i2c-2").unwrap()));
+        assert_eq!(fields["byte_i2c"].as_array().unwrap().len(), 1);
     }
 
     fn xt3() -> Catalog {
@@ -1375,6 +1500,20 @@ mod tests {
         assert!(fields.contains_key("countdown_dials") && !fields.contains_key("adc_dials"));
     }
 
+    /// The X-T4 2.12 memory plan's FINE+RAW buffers lie above its 0xf0000000
+    /// processor DRAM space, so its bus masters reach DRAM to 4 GiB; the X-T3
+    /// declares no such buffers.
+    #[test]
+    fn xt4_bus_masters_reach_dram_above_the_processor_space() {
+        let xt4 = ResolvedConfiguration::bundled("xt4-212").unwrap();
+        let fields = Catalog::new(&xt4).unwrap().body_fields().unwrap();
+        assert_eq!(fields["ram_size"], json!(0xf000_0000u64));
+        assert_eq!(fields["bus_dram_limit"], json!(0x1_0000_0000u64));
+        let xt3 = ResolvedConfiguration::bundled("xt3-511").unwrap();
+        let fields = Catalog::new(&xt3).unwrap().body_fields().unwrap();
+        assert!(!fields.contains_key("bus_dram_limit"));
+    }
+
     #[test]
     fn xp4_bodies_take_the_jpeg_decoder_beside_the_encoder() {
         for id in ["xt3-511", "xt4-212"] {
@@ -1400,6 +1539,43 @@ mod tests {
         let xt3 = ResolvedConfiguration::bundled("xt3-511").unwrap();
         let fields = Catalog::new(&xt3).unwrap().body_fields().unwrap();
         assert_eq!(fields["storage_dma_linked"], json!([1]));
+    }
+
+    /// The X-T4 declares the frame timing of its movie recording readout
+    /// (sensor register 0x01 = 0): the timing generator's lines, in clocks of
+    /// 72 MHz, outside the still read-out (shutter line in 0x18 / 0x19).
+    #[test]
+    fn xp4_sensor_frame_timing_reaches_the_board() {
+        let xt4 = ResolvedConfiguration::bundled("xt4-212").unwrap();
+        let fields = Catalog::new(&xt4).unwrap().body_fields().unwrap();
+        assert_eq!(
+            fields["imaging_frame_timing"],
+            json!({"readout": 0, "shutter_register": 0x18, "clock_hz": 72000000,
+                "ticks_per_second": 54000000})
+        );
+        let xt3 = ResolvedConfiguration::bundled("xt3-511").unwrap();
+        let fields = Catalog::new(&xt3).unwrap().body_fields().unwrap();
+        assert!(fields.get("imaging_frame_timing").is_none());
+    }
+
+    /// The X-T4 declares its video unit (page 0xffe00000, line 138, queues at
+    /// VPU address 0x10079000, H.264 stand-in pictures); no other XP4 body does.
+    #[test]
+    fn xt4_declares_its_video_unit_and_no_other_body_does() {
+        let xt4 = ResolvedConfiguration::bundled("xt4-212").unwrap();
+        let fields = Catalog::new(&xt4).unwrap().body_fields().unwrap();
+        assert_eq!(
+            fields["mali_v61"],
+            json!({"base": 0xffe0_0000u64, "irq": 138, "ticks": 54000, "queues": 0x1007_9000u64,
+                "h264": {"width": 3840, "height": 2160, "level": 51},
+                "go_state_change": true, "stop_state_change": true})
+        );
+        for (id, resolved) in xp4_configurations() {
+            if id != "xt4-212" {
+                let fields = Catalog::new(&resolved).unwrap().body_fields().unwrap();
+                assert!(fields.get("mali_v61").is_none(), "{id}");
+            }
+        }
     }
 
     /// Both X-T3 SD hosts are built, each with its own status interrupt; the
@@ -1432,6 +1608,39 @@ mod tests {
         }
     }
 
+    /// The X-T3 sensor pulses GIC 101 at every frame start; a definition
+    /// without a sensor command block has no pulse.
+    #[test]
+    fn xt3_sensor_pulses_its_frame_start_line() {
+        let mut fields = xt3().processor_fields().unwrap();
+        fields.extend(xt3().body_fields().unwrap());
+        assert_eq!(fields["imaging_frame_start_pulse"], 101);
+        assert_eq!(fields["imaging"][0][4], json!([102, 100]));
+        for (id, resolved) in xp4_configurations() {
+            let catalog = Catalog::new(&resolved).unwrap();
+            let mut fields = catalog.processor_fields().unwrap();
+            fields.extend(catalog.body_fields().unwrap());
+            assert_eq!(
+                fields.contains_key("imaging_frame_start_pulse"),
+                fields.contains_key("imaging"),
+                "{id}"
+            );
+        }
+    }
+
+    /// X-T3 5.11 movie recording expects one 1001/30000 s frame, 1801800
+    /// ticks at 54 MHz, and the MOVDC outputs keep the sensor's period.
+    #[test]
+    fn xt3_sensor_and_movdc_frames_share_the_movie_frame_period() {
+        let mut fields = xt3().processor_fields().unwrap();
+        fields.extend(xt3().body_fields().unwrap());
+        assert_eq!(fields["imaging"][1][0], 1_801_800);
+        assert_eq!(fields["imaging"][1][1], 450_450);
+        let movdc = fields["movdc"].as_array().unwrap();
+        assert_eq!(movdc.len(), 2);
+        assert!(movdc.iter().all(|output| output[3] == 1_801_800));
+    }
+
     #[test]
     fn xe4_checksum_power_peer_carries_its_declared_wake_alarm() {
         let resolved = ResolvedConfiguration::bundled("xe4-201-handoff").unwrap();
@@ -1446,20 +1655,46 @@ mod tests {
         );
     }
 
-    /// A body without a declared alarm keeps the device graph it had before
-    /// alarms existed, so its saved snapshots still match.
+    /// The physical X-S10 3.11 SD startup with USB attached (2026-12-01): the
+    /// stock writes back register 14 after reading it and stores 0x0097 in
+    /// register 18 before power-off. Without these rules the peer refuses both
+    /// writes and the emulated startup stops there.
+    #[test]
+    fn xs10_checksum_power_peer_carries_its_observed_write_backs() {
+        let resolved = ResolvedConfiguration::bundled("xs10-311").unwrap();
+        let fields = Catalog::new(&resolved).unwrap().body_fields().unwrap();
+        assert_eq!(
+            fields["checksum_power_rules"],
+            json!({"echo_input_writes": [14], "stored_registers": [18]})
+        );
+        let peer = &fields["checksum_power_spi"];
+        let inputs = peer
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|field| field.as_object().filter(|map| map.contains_key("25")))
+            .expect("X-S10 power peer inputs");
+        for (register, value) in [("3", 0x01be), ("4", 0x02c6), ("14", 0x0011), ("25", 0x0018)] {
+            assert_eq!(inputs[register], json!(value), "register {register}");
+        }
+    }
+
+    /// A body without a declared alarm or write-back rules keeps the device
+    /// graph it had before those existed, so its saved snapshots still match.
     #[test]
     fn checksum_power_peers_without_an_alarm_keep_their_definition() {
         let mut peers = 0;
         for (id, resolved) in xp4_configurations() {
-            if id == "xe4-201-handoff" {
-                continue;
-            }
             let fields = Catalog::new(&resolved).unwrap().body_fields().unwrap();
             if let Some(peer) = fields.get("checksum_power_spi") {
                 peers += 1;
                 assert_eq!(peer.as_array().unwrap().len(), 9, "{id}");
-                assert!(!fields.contains_key("checksum_power_alarm"), "{id}");
+                if id != "xe4-201-handoff" {
+                    assert!(!fields.contains_key("checksum_power_alarm"), "{id}");
+                }
+                if !id.starts_with("xs10-") {
+                    assert!(!fields.contains_key("checksum_power_rules"), "{id}");
+                }
             }
         }
         assert!(peers > 0);

@@ -42,6 +42,14 @@ pub trait Controls: Send {
     fn edge_at_raw_readout_end(&self) -> bool {
         false
     }
+    /// Whether frames are still withheld after a drive-mode change.
+    fn syncing(&self) -> bool {
+        false
+    }
+    /// Whether the sensor reads out under global reset, as for a still.
+    fn global_reset(&self) -> bool {
+        false
+    }
     /// Guest ticks for a span of sensor pixel clocks, when the sensor drives
     /// a frame clock. Receiver comparators place their points with it.
     fn pixel_clock_ticks(&self, _clocks: u64) -> Option<u64> {
@@ -50,6 +58,11 @@ pub trait Controls: Send {
     /// A receiver comparator output fired at this guest tick.
     fn comparator_edge(&mut self, _output: usize, _tick: u64) -> Result<(), String> {
         Ok(())
+    }
+    /// Whether the published exposure integrated behind a closed shutter, as
+    /// a long-exposure dark frame does: its pixels receive no light.
+    fn shutter_closed(&self) -> bool {
+        false
     }
 }
 #[derive(Deserialize)]
@@ -184,6 +197,12 @@ impl Sensor {
     ) {
         self.projection = Some(projection);
     }
+    pub fn syncing(&self) -> bool {
+        self.controls.as_ref().is_some_and(|c| c.syncing())
+    }
+    pub fn global_reset(&self) -> bool {
+        self.controls.as_ref().is_some_and(|c| c.global_reset())
+    }
     pub fn edge_at_raw_readout_end(&self) -> bool {
         self.controls
             .as_ref()
@@ -296,14 +315,14 @@ impl Sensor {
     }
     pub fn controls(&self) -> serde_json::Value {
         serde_json::json!({"controller":self.controls.as_ref().map(|c|c.save()),
-            "latched":self.exposed.as_ref().map(|e|(e.exposure,e.aperture_squared,e.focus_shift_mm))})
+            "latched":self.exposed.as_ref().map(|e|(e.exposure,e.aperture_squared,e.focus_shift_mm,e.shutter_closed()))})
     }
     pub fn restore_controls(&mut self, state: &serde_json::Value) -> Result<(), String> {
         if let Some(c) = &mut self.controls {
             c.restore(state.get("controller").ok_or("missing sensor controller")?)?;
         }
         self.exposed = if let Some(sample) = state.get("latched").filter(|v| !v.is_null()) {
-            let (exposure, aperture, focus): (_, _, Option<f64>) =
+            let (exposure, aperture, focus, closed): (_, _, Option<f64>, bool) =
                 serde_json::from_value(sample.clone()).map_err(|e| e.to_string())?;
             let calibration = self
                 .radiometry
@@ -316,6 +335,9 @@ impl Sensor {
                 aperture,
                 calibration,
             )?;
+            if closed {
+                frame = frame.close_shutter()?;
+            }
             if let Some(focus) = focus {
                 if self.projection.is_none() {
                     return Err("sampled focus has no optical projection".into());
@@ -355,7 +377,16 @@ impl Sensor {
             return Ok(None);
         }
         if let Some((calibration, exposure, aperture)) = &self.radiometry {
-            self.exposed = ExposedFrame::capture(&self.frames, exposure, aperture, *calibration)?;
+            let closed = self.controls.as_ref().is_some_and(|c| c.shutter_closed());
+            self.exposed = ExposedFrame::capture(&self.frames, exposure, aperture, *calibration)?
+                .map(|frame| {
+                    if closed {
+                        frame.close_shutter()
+                    } else {
+                        Ok(frame)
+                    }
+                })
+                .transpose()?;
             if let (Some(projection), Some(frame)) = (&self.projection, &mut self.exposed) {
                 frame.focus_shift_mm = Some(projection.focus()?);
             }
@@ -688,6 +719,7 @@ mod tests {
                             shutter: None,
                             rolling_references: vec![],
                             mode_change_frames: 0,
+                            synced_modes: vec![],
                             preview_field: None,
                             curtains: None,
                         },

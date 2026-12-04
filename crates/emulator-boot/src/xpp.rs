@@ -634,6 +634,7 @@ fn block_register_layouts(
             BlockDevice::Display {
                 picture_layout,
                 video_layout,
+                overlay_layout,
                 pixel_clock_ticks,
                 basis,
                 frame_basis,
@@ -644,6 +645,7 @@ fn block_register_layouts(
                 handshake_ticks,
                 scanout,
                 order,
+                ..
             } => {
                 if let Some(pixel_clock_ticks) = pixel_clock_ticks {
                     lcdc.push(Lcdc {
@@ -653,6 +655,7 @@ fn block_register_layouts(
                         picture_layout: picture_layout.as_ref().map(|_| "abgr8888-straight".into()),
                         pixel_clock_ticks: *pixel_clock_ticks,
                         video_layout: video_layout.as_ref().map(|_| "yycbcr422".into()),
+                        overlay_layout: overlay_layout.as_ref().map(|_| "yycbcr422".into()),
                     });
                 }
                 if let Some(period_ticks) = period_ticks {

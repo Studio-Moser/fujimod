@@ -107,6 +107,12 @@ impl InterruptLine {
     }
 }
 
+/// A board's host scene, shared by its runtime and its imaging models: a
+/// `fujimod_emulator_imaging::frame::HostScene`, type-erased here because the
+/// imaging crate builds on this one. The handle stays the same for the board's
+/// life; a scene change replaces the picture inside it.
+pub type HostSceneSlot = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
 /// Services a runtime gives its devices.
 pub trait Host {
     /// Guest virtual time in the board's unit (X70: virtual timer ticks, so the
@@ -126,6 +132,12 @@ pub trait Host {
     fn compute_workers(&self) -> usize {
         0
     }
+    /// The board's host scene, the picture its imaging models present, when
+    /// the runtime keeps one per board ([`HostSceneSlot`]). `None` leaves those
+    /// models on their flat source.
+    fn host_scene(&self) -> Option<HostSceneSlot> {
+        None
+    }
     /// Call `device.event(cx, token)` at board time `at`.
     fn schedule(&mut self, device: usize, at: u64, token: u64);
     /// Assert or release a level interrupt line (GIC-style boards).
@@ -135,6 +147,11 @@ pub trait Host {
     fn pulse_irq(&mut self, line: u32) {
         self.set_irq(line, true);
         self.set_irq(line, false);
+    }
+    /// Whether `set_irq(line, true)` then `set_irq(line, false)` would leave
+    /// the interrupt controller exactly as it is. Default: never.
+    fn irq_drive_is_quiet(&self, _line: u32) -> bool {
+        false
     }
     /// Latch interrupt `line` for core `cpu` (per-core controllers, X70).
     fn raise_irq(&mut self, cpu: usize, line: u32) -> Result<(), String>;
@@ -231,6 +248,10 @@ impl<'a> Cx<'a> {
     pub fn compute_workers(&self) -> usize {
         self.host.compute_workers()
     }
+    /// The board's host scene ([`Host::host_scene`]).
+    pub fn host_scene(&self) -> Option<HostSceneSlot> {
+        self.host.host_scene()
+    }
     /// Service a composite device's already-due effect at its declared tick.
     /// This changes only the child clock view; it never advances the runtime.
     pub fn at_tick(&mut self, tick: u64, effect: impl FnOnce(&mut Self)) {
@@ -250,6 +271,9 @@ impl<'a> Cx<'a> {
     }
     pub fn pulse_irq(&mut self, line: u32) {
         self.host.pulse_irq(line);
+    }
+    pub fn irq_drive_is_quiet(&self, line: u32) -> bool {
+        self.host.irq_drive_is_quiet(line)
     }
     pub fn raise_irq(&mut self, cpu: usize, line: u32) -> Result<(), String> {
         self.host.raise_irq(cpu, line)
@@ -427,6 +451,14 @@ pub trait Device: Send + std::any::Any {
     ) -> Option<&mut (dyn crate::capability::SerialStatus + 'static)> {
         None
     }
+    fn serial_backup_power(&self) -> Option<&(dyn crate::capability::SerialBackupPower + 'static)> {
+        None
+    }
+    fn serial_backup_power_mut(
+        &mut self,
+    ) -> Option<&mut (dyn crate::capability::SerialBackupPower + 'static)> {
+        None
+    }
     fn touch_panel(&self) -> Option<&(dyn crate::capability::TouchPanel + 'static)> {
         None
     }
@@ -538,6 +570,19 @@ pub trait Device: Send + std::any::Any {
     /// A future or absent `next_deadline(now)` stays identical as the clock
     /// advances toward that deadline, until the device or its inputs change.
     fn future_deadline_is_stable(&self) -> bool {
+        false
+    }
+    /// Whether the model keeps state that `Cx::irq_drive_is_quiet` answered,
+    /// so the board reports guest accesses to the interrupt controller with
+    /// `interrupt_controller_accessed`.
+    fn observes_interrupt_controller(&self) -> bool {
+        false
+    }
+    /// A guest access to the interrupt controller completed at `now`, after
+    /// every device event due by then. `quiet` answers as
+    /// `Cx::irq_drive_is_quiet` now does. Returns whether `next_deadline`
+    /// may have changed.
+    fn interrupt_controller_accessed(&mut self, _now: u64, _quiet: &dyn Fn(u32) -> bool) -> bool {
         false
     }
     /// A read of `size` bytes at `address` (absolute, so one model can own

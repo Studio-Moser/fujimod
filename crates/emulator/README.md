@@ -5,6 +5,9 @@ and inputs. Native camera startup supports EXR II, X-Processor Pro, XP4, and
 XP5. Unsupported hardware stops execution and remains visible in the JSON
 report.
 
+[XP4-PERFORMANCE.md](XP4-PERFORMANCE.md) has notes on X-T4 emulation speed: profiles,
+the speed changes, and the gate used to keep both CPU backends exact.
+
 ## Build on Linux or macOS
 
 Install the platform's C/C++ development tools (the Xcode Command Line Tools
@@ -118,6 +121,19 @@ The command prints a JSON report and exits 0 at REC, 2 at an instruction limit
 or execution frontier, and 1 for invalid inputs or screenshot errors. A requested
 PNG captures the currently composed LCD without advancing the guest. Input
 files are read only; firmware-written settings remain in the session's medium.
+
+The `run_report` in the native CLI receipt records time spent in the board
+scheduler, guest time, wall time per guest second, and instruction counts and
+rates for each core. The first presented frame and the observed shooting screen
+each have a guest and wall timestamp. A milestone is null until the runner
+observes it. A camera without a REC observer can still report its first frame.
+
+The report ranks devices by estimated service time. It counts mapped accesses
+serviced by the board or its device workers and times one in every 1,024 on
+each path. Reads completed inside a CPU engine incur no board service.
+Set `FUJIMOD_DEVICE_COSTS=0` before opening a board to disable device sampling
+for overhead comparisons. `FUJIMOD_ACCESS_HISTOGRAM` remains opt-in for
+per-register detail.
 
 Rust embedding uses `fujimod_emulator_boot::{Options, open, to_rec, screenshot}`;
 set `Options.configuration_id` and `Options.overlays` to select the run.

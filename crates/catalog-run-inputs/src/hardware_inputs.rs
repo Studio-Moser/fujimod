@@ -962,12 +962,38 @@ pub struct Rtc {
     pub stage_high: u64,
     /// Declared stage low.
     pub stage_low: u64,
+    /// Initial value of each staging register; defaults to zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_staged_word: Option<u16>,
     /// Declared strobe.
     pub strobe: Strobe,
     /// Declared ticks per second.
     pub ticks_per_second: u64,
     /// Declared valid mask.
     pub valid_mask: u64,
+    /// Allow reading the staged seconds halves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage_readback: bool,
+    /// Allow a repeated retained commit when no retained words were rewritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idempotent_retained_commit: bool,
+}
+
+/// Declared stock write-backs a checksum power peer accepts. None of them
+/// changes another register or supplies a power effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetPowerPeerRules"))]
+pub struct PowerPeerRules {
+    /// Declared basis.
+    pub basis: String,
+    /// Fixed inputs that accept a write of exactly their declared value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub echo_input_writes: Vec<u64>,
+    /// Plain words outside the retained commit: a write stores, a read returns it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_registers: Vec<u64>,
 }
 
 /// Declared power checksum registers facts.
@@ -992,6 +1018,9 @@ pub struct PowerChecksumRegisters {
     /// Declared rtc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtc: Option<Rtc>,
+    /// Declared stock write-back rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<PowerPeerRules>,
 }
 
 /// Declared spi inputs facts.
@@ -1454,6 +1483,88 @@ impl Xp4StorageDmaAudio {
     }
 }
 
+/// The frame length of one readout of an XP4 body's image sensor: while
+/// sensor register 0x01 holds `readout`, a frame lasts as long as the sensor
+/// command block's timing generator programs (lines at +0x194, line length
+/// in clocks of `clock_hz` at +0x198), except the still read-out, whose
+/// shutter line (the 16-bit word at `shutter_register`) is 0 or 1. Other
+/// frames keep the declared stand-in frame period. Read by the board option
+/// `imaging_frame_timing`, with the processor's `cpu-tick` clock as its tick
+/// rate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4SensorFrameTiming"))]
+pub struct Xp4SensorFrameTiming {
+    /// Declared basis.
+    pub basis: String,
+    /// The value of sensor register 0x01 that selects the timed readout.
+    pub readout: u8,
+    /// Sensor register of the shutter line's low byte (the next one holds the
+    /// high byte).
+    pub shutter_register: u16,
+    /// Clock of the timing generator's line length.
+    pub clock_hz: u64,
+}
+
+impl Xp4SensorFrameTiming {
+    /// Refuse an empty basis and a zero clock.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || self.clock_hz == 0 {
+            return Err("XP4 sensor frame timing requires a basis and a clock".into());
+        }
+        Ok(())
+    }
+}
+
+/// The XP4 video unit (an Arm Mali-V61 style host interface; the X-T4 drives
+/// it from both its H.264 and H.265 encoder paths). Read by the board option
+/// `mali_v61`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4Video"))]
+pub struct Xp4Video {
+    /// Declared basis.
+    pub basis: String,
+    /// Register window base.
+    pub base: u64,
+    /// Interrupt line of the unit.
+    pub irq: u64,
+    /// Ticks from a doorbell to the pass that answers it (a stand-in).
+    pub ticks: u64,
+    /// VPU address of the first queue page the driver maps.
+    pub queues: u64,
+    /// The codec of the recording the unit stands in for. The firmware takes
+    /// a header buffer of any other codec as a fault and stops, so this must
+    /// match the movie format the run selects (the stock default is H.264).
+    pub encoder: Xp4VideoEncoder,
+}
+
+/// The codec whose NAL units the stand-in video unit returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4VideoEncoder"))]
+pub enum Xp4VideoEncoder {
+    /// Flat grey H.264 pictures of a stand-in size.
+    H264,
+    /// Fixed stand-in H.265 NAL units (not a decodable stream).
+    H265,
+}
+
+impl Xp4Video {
+    /// Refuse an empty basis, an unaligned window and a zero answer delay.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || !self.base.is_multiple_of(0x1000) || self.ticks == 0 {
+            return Err(
+                "XP4 video unit requires a basis, a page-aligned base and a non-zero delay".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// The XP4 still develop from the sensor: a full-height sensor RAW DMA
 /// frame is the still picture, written from the host scene, and RECC
 /// develops its bands from the picture it recorded through the colour pages
@@ -1478,6 +1589,56 @@ pub struct Xp4StillDevelop {
     /// reads back from a RAF file (RAW CONVERSION); absent, such bands refuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_site: Option<[u8; 2]>,
+    /// The sensor's daylight white balance (green, red, blue levels, as the
+    /// body's RAF WB_GRBLevelsStandard daylight entry); absent, the X-T5
+    /// sensor model's colour response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_daylight: Option<[u16; 3]>,
+    /// Samples each colour statistics cell sums (split 2 : 5 : 2 over the
+    /// red, green and blue X-Trans sites), as the firmware counts them when it
+    /// subtracts the pedestal; absent, the statistics model's own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statistics_cell_samples: Option<u32>,
+    /// Samples each colour statistics cell sums while the sensor reads out
+    /// the still picture (the shutter line of `sensor_exposure` is 0 or 1);
+    /// absent, `statistics_cell_samples`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_statistics_cell_samples: Option<u32>,
+    /// How the sensor's registers set the exposure the read-out and the
+    /// metering statistics see; absent, the X-T5 gain-only law.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_exposure: Option<Xp4SensorExposure>,
+    /// Level per sample of the optical-black statistics blocks the input
+    /// buffer writes at every frame (the firmware measures the still
+    /// read-out's black from them); absent, none are written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_black_level: Option<u32>,
+}
+
+/// How a still develop's sensor registers set its exposure: a frame of a
+/// known readout exposes its length less the shutter line, at the analog gain
+/// 4095 / (4095 - code); a frame whose shutter line is 0 or 1 is the still
+/// read-out, which the mechanical shutter times.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4SensorExposure"))]
+pub struct Xp4SensorExposure {
+    /// Register of the 12-bit gain code's bits 7..0 (the next holds bits 11..8).
+    pub gain_register: u16,
+    /// Register of the shutter line's low byte (the next holds the high byte).
+    pub shutter_register: u16,
+    /// Register whose value selects the readout.
+    pub readout_register: u16,
+    /// Frame length in lines of each known readout: [readout value, lines].
+    pub readout_lines: Vec<[u32; 2]>,
+    /// Exposed lines that integrate as long as the reference exposure.
+    pub reference_lines: u32,
+    /// Register the firmware writes when it programs the sensor; before it
+    /// has, a zero shutter line isn't a still read-out.
+    pub programmed_register: u16,
+    /// The still read-out's exposure in thousandths of the last live frame's.
+    pub still_permille: u32,
 }
 
 impl Xp4StillDevelop {
@@ -1491,6 +1652,27 @@ impl Xp4StillDevelop {
             .is_some_and(|site| site.iter().any(|&v| v >= 6))
         {
             return Err("XP4 still develop file site must lie in the 6 x 6 X-Trans tile".into());
+        }
+        if self.sensor_daylight.is_some_and(|l| l.contains(&0))
+            || self.statistics_cell_samples.is_some_and(|n| n < 9)
+        {
+            return Err("XP4 still develop sensor levels and cell samples must be positive".into());
+        }
+        if self.still_statistics_cell_samples.is_some_and(|n| n < 9)
+            || self.optical_black_level == Some(0)
+        {
+            return Err("XP4 still develop still cells and optical black must be positive".into());
+        }
+        if let Some(law) = &self.sensor_exposure
+            && (law.readout_lines.is_empty()
+                || law
+                    .readout_lines
+                    .iter()
+                    .any(|&[mode, lines]| mode > 0xff || lines == 0)
+                || law.reference_lines == 0
+                || law.still_permille == 0)
+        {
+            return Err("XP4 sensor exposure needs readouts of 8-bit values and positive lines, reference lines and still exposure".into());
         }
         Ok(())
     }
@@ -1602,9 +1784,15 @@ pub struct HardwareReset {
     /// Declared XP4 storage DMA channels that carry sound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xp4_storage_dma_audio: Option<Xp4StorageDmaAudio>,
+    /// Declared XP4 video unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_video: Option<Xp4Video>,
     /// Declared XP4 still develop from the sensor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xp4_still_develop: Option<Xp4StillDevelop>,
+    /// Declared frame timing of one XP4 sensor readout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_sensor_frame_timing: Option<Xp4SensorFrameTiming>,
     /// Declared shutter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<ShutterInput>,
@@ -1655,6 +1843,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sensor_frame_timing_refuses_no_basis_and_no_clock() {
+        let timing = |basis: &str, clock_hz| Xp4SensorFrameTiming {
+            basis: basis.into(),
+            readout: 0,
+            shutter_register: 0x18,
+            clock_hz,
+        };
+        assert!(timing("declared", 72_000_000).validate().is_ok());
+        assert!(timing(" ", 72_000_000).validate().is_err());
+        assert!(timing("declared", 0).validate().is_err());
+    }
+
+    #[test]
     fn audio_storage_channels_refuse_repeats_out_of_range_empty_lists_and_no_rate() {
         let audio = |channels: Vec<u64>, bytes_per_second| Xp4StorageDmaAudio {
             basis: "declared".into(),
@@ -1670,6 +1871,22 @@ mod tests {
     }
 
     #[test]
+    fn the_video_unit_refuses_an_empty_basis_an_unaligned_base_and_no_delay() {
+        let video = |basis: &str, base, ticks| Xp4Video {
+            basis: basis.into(),
+            base,
+            irq: 138,
+            ticks,
+            queues: 0x1007_9000,
+            encoder: Xp4VideoEncoder::H265,
+        };
+        assert!(video("declared", 0xffe0_0000, 54_000).validate().is_ok());
+        assert!(video(" ", 0xffe0_0000, 54_000).validate().is_err());
+        assert!(video("declared", 0xffe0_0010, 54_000).validate().is_err());
+        assert!(video("declared", 0xffe0_0000, 0).validate().is_err());
+    }
+
+    #[test]
     fn linked_storage_channels_refuse_repeats_out_of_range_and_empty_lists() {
         let linked = |channels: Vec<u64>| Xp4StorageDmaLinked {
             basis: "declared".into(),
@@ -1682,5 +1899,29 @@ mod tests {
         let mut unexplained = linked(vec![1]);
         unexplained.basis = " ".into();
         assert!(unexplained.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod rtc_tests {
+    use super::Rtc;
+    use serde_json::json;
+
+    #[test]
+    fn rtc_options_default_off_and_round_trip_when_enabled() {
+        let base = json!({"control":100, "read_low":101, "read_high":102,
+            "stage_low":103, "stage_high":104, "commit_value":514,
+            "valid_mask":2, "retained_valid_mask":1,
+            "strobe":{"mask":512, "set_through_ticks":2, "clear_from_ticks":5},
+            "initial_control":0, "initial_seconds":0, "ticks_per_second":10});
+        let rtc: Rtc = serde_json::from_value(base.clone()).unwrap();
+        assert!(!rtc.stage_readback && !rtc.idempotent_retained_commit);
+        assert_eq!(serde_json::to_value(&rtc).unwrap(), base);
+        let mut enabled = base;
+        enabled["stage_readback"] = true.into();
+        enabled["idempotent_retained_commit"] = true.into();
+        let rtc: Rtc = serde_json::from_value(enabled.clone()).unwrap();
+        assert!(rtc.stage_readback && rtc.idempotent_retained_commit);
+        assert_eq!(serde_json::to_value(rtc).unwrap(), enabled);
     }
 }

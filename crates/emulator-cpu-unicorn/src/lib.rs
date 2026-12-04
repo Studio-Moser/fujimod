@@ -23,6 +23,8 @@ mod actlr_tests;
 mod alignment_tests;
 mod architecture;
 #[cfg(test)]
+mod bank_tests;
+#[cfg(test)]
 mod code_store_tests;
 mod code_tracking;
 #[cfg(test)]
@@ -40,6 +42,8 @@ pub mod maintenance;
 mod maintenance_tests;
 #[cfg(test)]
 mod register_batch_tests;
+#[cfg(test)]
+mod store_hook_parking_tests;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::CStr;
@@ -190,6 +194,7 @@ impl Library {
             identity: Identity::allocate(),
             hooks: RefCell::new(BTreeMap::new()),
             next_hook: Cell::new(1),
+            parked_store_hook: RefCell::new(None),
             translation: RefCell::new(None),
             code_store: RefCell::new(None),
             code_tracking: None,
@@ -224,8 +229,15 @@ impl Library {
                 (core.api.uc_ctl)(raw, ffi::ctl(12, 1, 1), 0i32)
             })?;
         }
+        // Unicorn's Windows VEH commits 4 MiB (COMMIT_COUNT * 4096) per fault
+        // and miscomputes the tail clamp when the reserved TCG buffer is smaller.
+        let tcg_bytes = if cfg!(target_os = "windows") {
+            translation_cache_size_bytes.max(4 * 1024 * 1024)
+        } else {
+            translation_cache_size_bytes
+        };
         check(&core.api, unsafe {
-            (core.api.uc_ctl)(raw, ffi::ctl(13, 1, 1), translation_cache_size_bytes)
+            (core.api.uc_ctl)(raw, ffi::ctl(13, 1, 1), tcg_bytes)
         })?;
         // Page-hook code invalidation requires translation-installed watches.
         // A plain AArch64 core has none; the A-profile execution installs a
@@ -259,6 +271,38 @@ impl Library {
                 0,
             )
         })?;
+        if model == Model::CortexA7 {
+            // Cortex-A7 MPCore TRM DDI0464F Table 4-3: SCR, NSACR, ACTLR,
+            // and CPACR reset to zero. Unicorn's compatibility setup starts
+            // in Non-secure state, so restore the architectural Secure reset
+            // state explicitly. Leave other CPU models alone.
+            core.coprocessor(
+                arm::Coprocessor {
+                    cp: 15,
+                    opc1: 0,
+                    crn: 1,
+                    crm: 1,
+                    opc2: 0,
+                    secure: 1,
+                    wide: false,
+                },
+                Some(0),
+            )?;
+            for opc2 in [1, 2] {
+                core.coprocessor(
+                    arm::Coprocessor {
+                        cp: 15,
+                        opc1: 0,
+                        crn: 1,
+                        crm: 0,
+                        opc2,
+                        secure: 0,
+                        wide: false,
+                    },
+                    Some(0),
+                )?;
+            }
+        }
         Ok(core)
     }
 }
@@ -278,6 +322,10 @@ pub struct Core {
     identity: Identity,
     hooks: RefCell<BTreeMap<usize, StoredHook>>,
     next_hook: Cell<usize>,
+    /// A removed whole-address-space store hook, kept installed but watched
+    /// (and its callback skipped) so that installing it again need not add a
+    /// hook and flush the TLB. Its key is the one it was installed under.
+    parked_store_hook: RefCell<Option<(usize, StoredHook)>>,
     translation: RefCell<Option<Box<InstalledTranslationHooks>>>,
     code_store: RefCell<Option<Box<InstalledCodeStore>>>,
     code_tracking: Option<Box<code_tracking::CodeTracking>>,
@@ -543,6 +591,8 @@ struct StoredHook {
 }
 struct HookData {
     hook: Hook,
+    /// Set while the hook is parked: removed as far as callers can tell.
+    parked: Cell<bool>,
     thumb_metadata: Rc<Cell<bool>>,
     instruction_active: Rc<Cell<bool>>,
     error: Rc<RefCell<Option<String>>>,
@@ -923,6 +973,85 @@ impl Core {
     fn invalidate_memory_regions(&self) {
         *self.memory_regions.borrow_mut() = None;
     }
+    /// Whether removing the hook under `key` may park it instead: an
+    /// unwatched store hook over every address on an engine that tracks its
+    /// translated code. Such a hook is removed and installed again around
+    /// many runs. Each removal and installation changes the engine's hook
+    /// lists, and an installation flushes the TLB.
+    fn parks(&self, key: usize) -> bool {
+        self.code_tracking.is_some()
+            && self.api.extensions.hook_watched.is_some()
+            && self
+                .hooks
+                .borrow()
+                .get(&key)
+                .and_then(|stored| stored._context.as_ref())
+                .is_some_and(|context| {
+                    matches!(
+                        context.hook,
+                        Hook::Memory {
+                            read: false,
+                            write: true,
+                            range: HookRange::All,
+                            ..
+                        }
+                    )
+                })
+    }
+    /// Install `hook` by unparking the parked store hook, when that is the same
+    /// hook and the last one installed: the engine then calls it in the
+    /// order a new installation would, after every other hook.
+    fn unpark_store_hook(&self, hook: Hook) -> Result<Option<HookId>, String> {
+        let same = |parked: Hook| match (parked, hook) {
+            (
+                Hook::Memory {
+                    callback: a,
+                    data: x,
+                    read: false,
+                    write: true,
+                    range: HookRange::All,
+                },
+                Hook::Memory {
+                    callback: b,
+                    data: y,
+                    read: false,
+                    write: true,
+                    range: HookRange::All,
+                },
+            ) => std::ptr::fn_addr_eq(a, b) && x == y,
+            _ => false,
+        };
+        let key = self.next_hook.get();
+        let Some((_, stored)) = self
+            .parked_store_hook
+            .borrow_mut()
+            .take_if(|(parked, stored)| {
+                *parked + 1 == key && same(stored._context.as_ref().unwrap().hook)
+            })
+        else {
+            self.discard_parked_store_hook()?;
+            return Ok(None);
+        };
+        let Some(next) = key.checked_add(1) else {
+            self.check(unsafe { (self.api.uc_hook_del)(self.raw, stored.native) })?;
+            return Err("CPU hook identity overflow".into());
+        };
+        let set = self.api.extensions.hook_watched.unwrap();
+        self.check(unsafe { set(self.raw, stored.native, false) })?;
+        stored._context.as_ref().unwrap().parked.set(false);
+        self.next_hook.set(next);
+        self.hooks.borrow_mut().insert(key, stored);
+        Ok(Some(HookId {
+            owner: self.identity,
+            key,
+        }))
+    }
+    fn discard_parked_store_hook(&self) -> Result<(), String> {
+        if let Some((_, stored)) = self.parked_store_hook.borrow_mut().take() {
+            self.check(unsafe { (self.api.uc_hook_del)(self.raw, stored.native) })?;
+        }
+        Ok(())
+    }
     fn hook_key(&self, hook: HookId) -> Result<usize, String> {
         if hook.owner != self.identity || !self.hooks.borrow().contains_key(&hook.key) {
             return Err("hook belongs to a different CPU or was removed".into());
@@ -979,6 +1108,36 @@ const TRANSLATION_GENERATION_COUNTER_NAMES: [&str; 12] = [
     "translation_generation_limited_count",
     "translation_generation_limited_tb_gen_code_elapsed_ns",
 ];
+impl Core {
+    /// The Unicorn bank selector (`sec`: 1 Secure, 0 Non-secure) for a host
+    /// coprocessor access. `secure: 1` names the Secure bank. `secure: 0`
+    /// names the copy the guest's own MRC and MCR reach, as on a backend
+    /// without banked registers. SCR.NS selects that copy (in Monitor mode
+    /// too, ARM DDI0406C B1.5.3), and a Cortex-A7 resets with SCR.NS clear,
+    /// so until the guest sets it the host must read and write the Secure
+    /// copies of SCTLR, TTBR0/1, TTBCR, DACR, VBAR and the other banked
+    /// registers.
+    fn coprocessor_bank(&self, register: arm::Coprocessor) -> Result<u32, String> {
+        if register.secure != 0 || self.model != Model::CortexA7 {
+            return Ok(register.secure);
+        }
+        // SCR exists only in the Secure bank.
+        let mut scr = ffi::CpReg {
+            cp: 15,
+            is64: 0,
+            sec: 1,
+            crn: 1,
+            crm: 1,
+            opc1: 0,
+            opc2: 0,
+            val: 0,
+        };
+        self.check(unsafe {
+            (self.api.uc_reg_read)(self.raw, 139, (&mut scr as *mut ffi::CpReg).cast())
+        })?;
+        Ok(u32::from(scr.val & 1 == 0))
+    }
+}
 impl Cpu for Core {
     fn identity(&self) -> Identity {
         self.identity
@@ -1120,7 +1279,7 @@ impl Cpu for Core {
         let mut raw = ffi::CpReg {
             cp: register.cp,
             is64: u32::from(register.wide),
-            sec: register.secure,
+            sec: self.coprocessor_bank(register)?,
             crn: register.crn,
             crm: register.crm,
             opc1: register.opc1,
@@ -1555,8 +1714,12 @@ impl Cpu for Core {
                 );
             }
         };
+        if let Some(id) = self.unpark_store_hook(hook)? {
+            return Ok(id);
+        }
         let mut data = Box::new(HookData {
             hook,
+            parked: Cell::new(false),
             thumb_metadata: self.thumb_metadata.clone(),
             instruction_active: self.instruction_active.clone(),
             error: self.callback_error.clone(),
@@ -1596,6 +1759,7 @@ impl Cpu for Core {
     }
     fn install_memory_restart_boundary(&self, span: HookRange) -> Result<HookId, String> {
         self.check_tlbi_mutation()?;
+        self.discard_parked_store_hook()?;
         let add = self.api.extensions.add_restart_boundary;
         if self.api.extensions.features & ffi::FEATURE_NATIVE_RESTART_BOUNDARY == 0 || add.is_none()
         {
@@ -1633,6 +1797,17 @@ impl Cpu for Core {
     fn remove_hook(&self, hook: HookId) -> Result<(), String> {
         self.check_tlbi_mutation()?;
         let key = self.hook_key(hook)?;
+        if self.parks(hook.key) {
+            self.discard_parked_store_hook()?;
+            let set = self.api.extensions.hook_watched.unwrap();
+            // A watched hook sees only watched pages (none unless something
+            // watches them), and its callback is skipped there.
+            self.check(unsafe { set(self.raw, key, true) })?;
+            let stored = self.hooks.borrow_mut().remove(&hook.key).unwrap();
+            stored._context.as_ref().unwrap().parked.set(true);
+            *self.parked_store_hook.borrow_mut() = Some((hook.key, stored));
+            return Ok(());
+        }
         self.check(unsafe { (self.api.uc_hook_del)(self.raw, key) })?;
         self.hooks.borrow_mut().remove(&hook.key);
         Ok(())
@@ -1994,7 +2169,9 @@ unsafe extern "C" fn memory(
             return;
         }
     };
-    if let Hook::Memory { callback, data, .. } = context.hook {
+    if let Hook::Memory { callback, data, .. } = context.hook
+        && !context.parked.get()
+    {
         unsafe {
             callback(access, address, size, value, data);
         }
@@ -2905,13 +3082,14 @@ mod tests {
             .unwrap();
         cpu.write_memory(0x1ffffe, &[1, 2]).unwrap();
         cpu.write_memory(0, &[3, 4]).unwrap();
+        // The Secure bank: a Cortex-A7 resets Secure (SCR.NS clear).
         let cp = |crn| arm::Coprocessor {
             cp: 15,
             opc1: 0,
             crn,
             crm: 0,
             opc2: 0,
-            secure: 0,
+            secure: 1,
             wide: false,
         };
         cpu.coprocessor(cp(2), Some(0x4000)).unwrap(); // TTBR0

@@ -105,6 +105,7 @@ impl State {
         let Self {
             execution_policy,
             device_workers: _,
+            host_scene: _,
             parked_until_sgi: _,
             host_pause: _,
             clock_limit: _,
@@ -138,6 +139,7 @@ impl State {
             mprofile,
             aprofile,
             armv7a,
+            send_events: _,
             armv7a_entries: _,
             entry_points: _,
             implementation_cluster,
@@ -165,6 +167,7 @@ impl State {
             // proof leaves no architectural trace to restore.
             mprofile_loops: _,
             // Host-only diagnostics; not part of a keyframe.
+            run_timing: _,
             access_histogram: _,
             store_observer: _,
             callback_service_time: _,
@@ -440,7 +443,10 @@ impl Board {
         self.quantum.set(saved.quantum);
         self.host_pause.set(saved.host_pause);
         self.isolated_core.set(saved.isolated_core);
-        Ok(())
+        drop(state);
+        // Watch the addresses the restored entries have not recorded yet.
+        self.watch_prune.set((0, self.watch_prune.get().1));
+        self.sync_watch_hooks()
     }
 }
 

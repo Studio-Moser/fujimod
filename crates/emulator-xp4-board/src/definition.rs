@@ -31,6 +31,9 @@ pub struct Definition {
     /// Explicit ARM backend for a session built directly from this definition.
     #[serde(default)]
     pub cpu_backend: Option<fujimod_catalog_configuration::RunCpuBackend>,
+    /// Optional fixed-window size in ticks for parallel interactive execution.
+    #[serde(default)]
+    pub parallel_windows: Option<u64>,
     /// Physically addressed RAM ranges where device access observes data-cache maintenance.
     #[serde(default)]
     pub coherent_ranges: Option<fujimod_emulator_cpu_unicorn::aprofile::CoherenceOptions>,
@@ -40,6 +43,11 @@ pub struct Definition {
     #[serde(default)]
     pub byte_i2c: Vec<ByteI2c>,
     pub ram_size: usize,
+    /// Exclusive end of the DRAM the bus masters address above `ram_size`:
+    /// DMA reaches it wherever no device window or memory region decodes the
+    /// address, and the processors do not map it.
+    #[serde(default)]
+    pub bus_dram_limit: Option<u64>,
     pub cores: usize,
     pub discovery: bool,
     #[serde(default)]
@@ -212,8 +220,18 @@ pub struct Definition {
     pub io_group_base: Option<u64>,
     #[serde(default)]
     pub decompressor: Option<(u64, u32)>,
+    /// Base, pixel-clock ticks, the two phase interrupts, then the picture,
+    /// video and overlay plane layouts.
     #[serde(default)]
-    pub lcdc: Vec<(u64, u64, u32, u32, Option<String>, Option<String>)>,
+    pub lcdc: Vec<(
+        u64,
+        u64,
+        u32,
+        u32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>,
     #[serde(default)]
     pub dmp: Option<(u64, u32)>,
     #[serde(default)]
@@ -267,6 +285,9 @@ pub struct Definition {
     /// Wake alarm of the checksum power SPI peer, absent when the body declares none.
     #[serde(default)]
     pub checksum_power_alarm: Option<fujimod_emulator_xp4_io::checksum_power_serial::AlarmConfig>,
+    /// Stock write-back rules of the checksum power SPI peer, absent when none are declared.
+    #[serde(default)]
+    pub checksum_power_rules: Option<fujimod_emulator_xp4_io::checksum_power_serial::PeerRules>,
     #[serde(default)]
     pub imaging: Option<(
         (u64, u64, Vec<u32>, Vec<u32>, Vec<u32>, Option<Vec<u32>>),
@@ -282,11 +303,21 @@ pub struct Definition {
     /// V_TIMING timer.
     #[serde(default)]
     pub imaging_frame_start_pulse: Option<u32>,
+    /// The declared `imaging` sensor's frames of one readout last as long as
+    /// the sensor command block's timing generator programs (see
+    /// `fujimod_emulator_sensor_input::sensor::GeneratorTiming`); absent by
+    /// default, when every frame keeps the declared stand-in period.
+    #[serde(default)]
+    pub imaging_frame_timing: Option<ImagingFrameTiming>,
+    /// Accept the sensor command's single-read DMA descriptor.
+    #[serde(default)]
+    pub sensor_single_read_descriptor: bool,
     /// The declared `imaging` sensor's still read-out carries the host scene
     /// (opt-in, see `fujimod_emulator_sensor_input::sensor::SceneReadout`):
     /// 16-bit frames of at least `min_lines` lines, with `optical_black`
     /// margins (samples on the left, lines on top). The scene is the
-    /// `XT5_SCENE` host input, colour bars when it is unset. The input
+    /// board's picture (its host scene, the camera's `picture`), colour bars
+    /// when it shows none. The input
     /// buffer statistics then measure the host scene through the sensor
     /// exposure too (mid grey when it is unset) instead of the declared
     /// uniform statistics scene. Absent, every frame is the synthetic ramp.
@@ -358,12 +389,72 @@ pub struct Definition {
     pub xpp_serial_replies: Vec<(u64, u32, u32)>,
 }
 
-/// See [`Definition::imaging_still_scene`].
+/// See [`Definition::imaging_frame_timing`]: sensor register 0x01 selects the
+/// timed readout, `shutter_register` holds the low byte of the shutter line
+/// that marks the still read-out (0 or 1), the generator counts lines in
+/// clocks of `clock_hz`, and the board's tick runs at `ticks_per_second`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagingFrameTiming {
+    pub readout: u8,
+    pub shutter_register: u16,
+    pub clock_hz: u64,
+    pub ticks_per_second: u64,
+}
+
+impl ImagingFrameTiming {
+    /// The sensor's timing; refused without a clock or a tick rate.
+    pub fn generator(
+        &self,
+    ) -> Result<fujimod_emulator_sensor_input::sensor::GeneratorTiming, String> {
+        if self.clock_hz == 0 || self.ticks_per_second == 0 {
+            return Err("Imaging frame timing needs a sensor clock and a tick rate".into());
+        }
+        Ok(fujimod_emulator_sensor_input::sensor::GeneratorTiming {
+            readout: self.readout,
+            shutter: self.shutter_register,
+            clock_hz: self.clock_hz,
+            ticks_per_second: self.ticks_per_second,
+        })
+    }
+}
+
+/// See [`Definition::imaging_still_scene`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImagingStillScene {
     pub optical_black: (u32, u32),
     pub min_lines: u32,
+    /// The sensor's daylight white balance (green, red, blue levels) when it isn't the X-T5
+    /// model's: the colour response the read-out and the metering statistics see.
+    #[serde(default)]
+    pub sensor_daylight: Option<[u16; 3]>,
+    /// Samples each colour statistics cell sums, split over the X-Trans sites.
+    #[serde(default)]
+    pub statistics_cell_samples: Option<u32>,
+    /// Samples each colour statistics cell sums while the sensor reads out the still picture.
+    #[serde(default)]
+    pub still_statistics_cell_samples: Option<u32>,
+    /// How the sensor's registers set its exposure (the catalog's `sensor_exposure`).
+    #[serde(default)]
+    pub sensor_exposure: Option<SensorExposure>,
+    /// Level per sample of the input buffer's optical-black statistics blocks.
+    #[serde(default)]
+    pub optical_black_level: Option<u32>,
+}
+
+/// The still develop's sensor exposure law, as the catalog declares it
+/// ([`fujimod_emulator_sensor_input::sensor::ExposureLaw`]).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SensorExposure {
+    pub gain_register: u16,
+    pub shutter_register: u16,
+    pub readout_register: u16,
+    pub readout_lines: Vec<(u8, u32)>,
+    pub reference_lines: u32,
+    pub programmed_register: u16,
+    pub still_permille: u32,
 }
 
 /// A command dial whose quadrature phases drive a countdown timer channel's
