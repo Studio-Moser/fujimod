@@ -122,6 +122,21 @@ fn still_offset(x70: u64) -> Option<u64> {
     }
 }
 
+/// Still YCbCr-unit word of each X70 film-stage word the still development
+/// reads from the unit 0xfffad000: the Q10 chroma pair (0xfffad224/0x228), the
+/// chroma toning scale, pair and fade (0xfffad248/0x24c/0x25c) and the luma
+/// band bounds and bands (0xfffad260..0x274). For a shot the chroma pair and
+/// bands hold the color unit's +0x504/+0x508 and +0x540..+0x554 words; RAW
+/// conversion programs them without reprogramming the color unit, ACROS
+/// clears the chroma pair and SEPIA clears it and sets the toning (scale
+/// 0x200, pair 0x1f940069: Cb -108, Cr 105).
+fn ycbcr_offset(x70: u64) -> Option<u64> {
+    match x70 {
+        0x604 | 0x608 | 0x628 | 0x62c | 0x63c | 0x640..=0x654 => Some(x70 - 0x3e0),
+        _ => None,
+    }
+}
+
 /// Tone-curve slot of each output channel, in R, G, B order. Slot 0 is the
 /// still unit's 0xfffac21c curve, slot 1 0xfffac258, slot 2 0xfffac294; the
 /// order is the only place it lives. Slot 1/2/3 = R/G/B is measured for
@@ -143,18 +158,37 @@ pub fn film(
     still: Option<&BTreeMap<u64, u32>>,
     words: &BTreeMap<u64, u32>,
 ) -> Result<Film, String> {
+    still_film(still, None, words)
+}
+
+/// [`film`] with, when `ycbcr` is given, the chroma pair and luma bands of
+/// the still YCbCr unit (see [`ycbcr_offset`]) in place of the color unit's.
+pub fn still_film(
+    still: Option<&BTreeMap<u64, u32>>,
+    ycbcr: Option<&BTreeMap<u64, u32>>,
+    words: &BTreeMap<u64, u32>,
+) -> Result<Film, String> {
     let live = |o: u64| words.get(&o).copied().unwrap_or(0);
     let still_word = |o: u64| still.and_then(|w| w.get(&o).copied()).unwrap_or(0);
+    let ycbcr_word = |o: u64| ycbcr.and_then(|w| w.get(&o).copied()).unwrap_or(0);
     if (0x300..0x318).step_by(4).all(|o| live(o) == 0) {
         return Err("Still development before the color unit was programmed".into());
     }
     if still.is_some() && (0x21c..0x2cc).step_by(4).all(|o| still_word(o) == 0) {
         return Err("Still development before the still tone unit was programmed".into());
     }
+    if ycbcr.is_some() && (0x260..=0x274).step_by(4).all(|o| ycbcr_word(o) == 0) {
+        return Err("Still development before the still YCbCr unit was programmed".into());
+    }
     let mut film = Film::default();
-    let word = |x70: u64| match still.and_then(|_| still_offset(x70)) {
-        Some(o) => still_word(o),
-        None => color_offset(x70).map_or(0, live),
+    let word = |x70: u64| {
+        if let Some(o) = ycbcr.and_then(|_| ycbcr_offset(x70)) {
+            return ycbcr_word(o);
+        }
+        match still.and_then(|_| still_offset(x70)) {
+            Some(o) => still_word(o),
+            None => color_offset(x70).map_or(0, live),
+        }
     };
     let points = |channel: usize, i: usize| {
         let slot = CURVE_SLOT_CHANNELS[channel] as u64;
@@ -2224,6 +2258,50 @@ pub(crate) mod tests {
         let red = film.develop([16383, 0, 0]);
         assert!(red[2] > 200 && red[1] < 128, "{red:?}");
         assert!(super::film(None, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn the_still_ycbcr_unit_holds_the_chroma_pair_and_luma_bands() {
+        assert_eq!(ycbcr_offset(0x604), Some(0x224));
+        assert_eq!(ycbcr_offset(0x608), Some(0x228));
+        assert_eq!(ycbcr_offset(0x62c), Some(0x24c));
+        assert_eq!(ycbcr_offset(0x63c), Some(0x25c));
+        assert_eq!(ycbcr_offset(0x640), Some(0x260));
+        assert_eq!(ycbcr_offset(0x654), Some(0x274));
+        assert_eq!(ycbcr_offset(0x500), None);
+        let (live, stock) = (provia(), still());
+        // A shot's YCbCr unit carries the color unit's words: it develops
+        // like the still law without it.
+        let mut ycbcr: BTreeMap<u64, u32> = [0x504, 0x508]
+            .into_iter()
+            .chain((0x540..=0x554).step_by(4))
+            .map(|o| (o - 0x2e0, live.get(&o).copied().unwrap_or(0)))
+            .collect();
+        let input = [9000, 5000, 2500];
+        let with = still_film(Some(&stock), Some(&ycbcr), &live).unwrap();
+        assert_eq!(
+            with.develop(input),
+            film(Some(&stock), &live).unwrap().develop(input)
+        );
+        assert!(with.develop(input)[2] > 140, "{:?}", with.develop(input));
+        // ACROS RAW conversion clears its chroma pair and leaves the color
+        // unit alone: the still is neutral.
+        ycbcr.insert(0x224, 0);
+        ycbcr.insert(0x228, 0);
+        let acros = still_film(Some(&stock), Some(&ycbcr), &live)
+            .unwrap()
+            .develop(input);
+        assert_eq!(&acros[1..], &[128, 128], "{acros:?}");
+        // SEPIA's toning, as RAW conversion programs it, warms the neutral
+        // still: Cb below and Cr above neutral.
+        ycbcr.insert(0x248, 0x200);
+        ycbcr.insert(0x24c, 0x1f94_0069);
+        ycbcr.insert(0x25c, 0x0010_0010);
+        let sepia = still_film(Some(&stock), Some(&ycbcr), &live)
+            .unwrap()
+            .develop(input);
+        assert!(sepia[1] < 120 && sepia[2] > 136, "{sepia:?}");
+        assert!(still_film(Some(&stock), Some(&BTreeMap::new()), &live).is_err());
     }
 
     #[test]
