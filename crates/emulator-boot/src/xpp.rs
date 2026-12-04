@@ -146,7 +146,9 @@ pub fn daylight_light(
     };
     let rgb = picture
         .rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|pixel| {
             let l = [0, 1, 2].map(|c| decode[usize::from(pixel[c])]);
             matrix.map(|row| encode((row[0] * l[0] + row[1] * l[1] + row[2] * l[2]) * scale))
