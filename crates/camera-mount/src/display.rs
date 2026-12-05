@@ -269,7 +269,7 @@ impl Profile {
                     emit("frame.bmp".into(), w, h, rgba)?;
                 }
                 use fujimod_framebuffer_xpp::{
-                    CONTROL, Decoder, LAYER_ENABLE, OSD_ENABLE, VIDEO_ENABLE,
+                    CONTROL, Decoder, OSD_ENABLE, VIDEO_ENABLE, WINDOW_ENABLE,
                 };
                 // The video plane alone, then each enabled OSD layer alone.
                 let decoder = Decoder { words };
@@ -280,13 +280,19 @@ impl Profile {
                         .video_shown()
                         .then_some((CONTROL, 0, control | VIDEO_ENABLE, 0));
                 let shown = decoder.layers_shown();
-                let layers = (0..4)
-                    .filter(|bit| shown & (1 << bit) != 0)
-                    .map(|bit| (LAYER_ENABLE, bit, control | OSD_ENABLE, 1 << bit));
+                let map = words.get(&WINDOW_ENABLE).copied().unwrap_or(0) & !0xffff;
+                let layers = (0..4).filter(|bit| shown & (1 << bit) != 0).map(|bit| {
+                    (
+                        WINDOW_ENABLE,
+                        bit,
+                        control | OSD_ENABLE,
+                        map | 1 << (4 * bit),
+                    )
+                });
                 for (r, bit, control, enable) in video.into_iter().chain(layers) {
                     let mut layer = words.clone();
                     layer.insert(CONTROL, control);
-                    layer.insert(LAYER_ENABLE, enable);
+                    layer.insert(WINDOW_ENABLE, enable);
                     if let Ok(Some((w, h, rgba, _))) = compose(&layer, read) {
                         emit(format!("layer/{r:x}.{bit}.bmp"), w, h, rgba)?;
                     }
