@@ -199,9 +199,12 @@ impl Capture {
     }
 
     /// The composed picture as red, green, blue, alpha bytes: the video
-    /// layer, then each OSD layer over it. OSD buffers hold premultiplied
-    /// blue, green, red, alpha words (the stock UI's red battery icon and red
-    /// shutter readout read blue taken as RGBA), so they are reordered here.
+    /// layer, then each OSD layer over it with straight alpha. OSD buffers
+    /// hold alpha, blue, green, red bytes. An X-T20 2.11 in REC (2026-12-03)
+    /// stores its aperture readout, blue on the screen, as `[255, 255, 200,
+    /// 140]`, a translucent shadow as `[86, 0, 0, 0]`, and translucent grey
+    /// as `[106, 118, 118, 118]`, whose colour above its alpha rules out
+    /// premultiplied pixels.
     #[allow(clippy::result_unit_err)]
     pub fn render(&self) -> Result<Vec<u8>, ()> {
         let (width, height) = self.extent();
@@ -235,22 +238,51 @@ impl Capture {
     }
 }
 
-/// Blend premultiplied blue, green, red, alpha OSD pixels over red, green,
-/// blue, alpha output pixels.
+/// Blend straight-alpha OSD pixels, stored alpha, blue, green, red, over
+/// red, green, blue, alpha output pixels.
 fn blend_osd(output: &mut [[u8; 4]], source: &[[u8; 4]]) {
     for (out, src) in output.iter_mut().zip(source) {
-        if *src == [0; 4] {
-            continue;
+        let [alpha, blue, green, red] = *src;
+        match alpha {
+            0 => {}
+            255 => *out = [red, green, blue, 255],
+            _ => {
+                let a = u32::from(alpha);
+                for (n, value) in [red, green, blue].into_iter().enumerate() {
+                    let value = u32::from(value) * a + u32::from(out[n]) * (255 - a);
+                    out[n] = ((value + 127) / 255) as u8;
+                }
+            }
         }
-        let [blue, green, red, alpha] = *src;
-        if alpha == 255 {
-            *out = [red, green, blue, 255];
-            continue;
-        }
-        let keep = 255 - u32::from(alpha);
-        for (n, value) in [red, green, blue].into_iter().enumerate() {
-            let value = u32::from(value) + (u32::from(out[n]) * keep + 127) / 255;
-            out[n] = value.min(255) as u8;
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blend_osd;
+
+    #[test]
+    fn osd_pixels_are_alpha_blue_green_red_with_straight_alpha() {
+        // X-T20 2.11 REC samples over green: the blue aperture readout, a
+        // translucent shadow and translucent grey.
+        let mut out = [[0, 255, 0, 255]; 4];
+        blend_osd(
+            &mut out,
+            &[
+                [255, 255, 200, 140],
+                [86, 0, 0, 0],
+                [106, 118, 118, 118],
+                [0, 9, 9, 9],
+            ],
+        );
+        assert_eq!(
+            out,
+            [
+                [140, 200, 255, 255],
+                [0, 169, 0, 255],
+                [49, 198, 49, 255],
+                [0, 255, 0, 255]
+            ]
+        );
     }
 }

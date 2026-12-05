@@ -48,9 +48,10 @@
 //! Format 0x333 is packed 4:2:2 `Y0 Y1 Cb Cr` with rows of two bytes per
 //! pixel, as in the camera's live-view buffers. The conversion to RGB
 //! (BT.601, limited range) is the shared raster law, not a measured one.
-//! OSD buffers hold blue, green, red, alpha words (the camera's red battery
-//! icon reads blue taken as RGBA); frames are red, green, blue, alpha like
-//! every other scanout, so the composer reorders the OSD pixels.
+//! OSD buffers hold alpha, blue, green, red bytes with straight alpha, as an
+//! X-T20 2.11 stores them in REC (camera read, 2026-12-03); frames are red,
+//! green, blue, alpha like every other scanout, so the composer reorders the
+//! OSD pixels.
 //!
 //! A declared handshake clock makes +0 a bit-16 status: a falling request
 //! sets status after that delay; a set request clears it. Other words retain
@@ -739,10 +740,10 @@ mod tests {
             ram: vec![0; 0x100],
             ..Screen::default()
         };
-        // Two 2 x 1 layers: opaque red (stored blue, green, red, alpha) then
-        // half-covering premultiplied white.
-        host.ram[0x40..0x48].copy_from_slice(&[0, 0, 255, 255, 0, 0, 0, 0]);
-        host.ram[0x80..0x88].copy_from_slice(&[128, 128, 128, 128, 0, 0, 0, 0]);
+        // Two 2 x 1 layers, stored alpha, blue, green, red: opaque red, then
+        // half-covering white.
+        host.ram[0x40..0x48].copy_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0]);
+        host.ram[0x80..0x88].copy_from_slice(&[128, 255, 255, 255, 0, 0, 0, 0]);
         let write = |out: &mut Output, host: &mut Screen, offset: u64, value: u32| {
             out.write(
                 &mut Cx::new(host, 0, 0, 0),
@@ -777,8 +778,8 @@ mod tests {
         assert_eq!(host.frames[1], host.frames[0]);
         assert!(Arc::ptr_eq(&host.frames[1].rgba, &host.frames[0].rgba));
 
-        // The bottom layer turns opaque blue (blue, green, red, alpha).
-        host.ram[0x40..0x44].copy_from_slice(&[255, 0, 0, 255]);
+        // The bottom layer turns opaque blue.
+        host.ram[0x40..0x44].copy_from_slice(&[255, 255, 0, 0]);
         host.now = 40;
         out.advance(&mut Cx::new(&mut host, 0, 0, 0));
         let frame = host.frames.last().unwrap();
@@ -810,7 +811,7 @@ mod tests {
         // A red 2 x 1 video pixel pair under one 2 x 1 OSD layer that is
         // clear over pixel 0 and half white over pixel 1.
         host.ram[0x20..0x24].copy_from_slice(&[81, 81, 90, 240]);
-        host.ram[0x80..0x88].copy_from_slice(&[0, 0, 0, 0, 128, 128, 128, 128]);
+        host.ram[0x80..0x88].copy_from_slice(&[0, 0, 0, 0, 128, 255, 255, 255]);
         let write = |out: &mut Output, host: &mut Screen, offset: u64, value: u32| {
             out.write(
                 &mut Cx::new(host, 0, 0, 0),
@@ -881,8 +882,8 @@ mod tests {
             ram: vec![0; 0x100],
             ..Screen::default()
         };
-        // One 2 x 1 OSD layer, its first pixel opaque red (blue, green, red, alpha).
-        host.ram[0x40..0x48].copy_from_slice(&[0, 0, 255, 255, 0, 0, 0, 0]);
+        // One 2 x 1 OSD layer, its first pixel opaque red (alpha, blue, green, red).
+        host.ram[0x40..0x48].copy_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0]);
         let write = |out: &mut Output, host: &mut Screen, offset: u64, value: u32| {
             out.write(
                 &mut Cx::new(host, 0, 0, 0),
@@ -930,7 +931,7 @@ mod tests {
             ..Screen::default()
         };
         // A 3 x 2 OSD layer: opaque green, transparent, then pixels outside 2 x 1.
-        host.ram[0x40..0x4c].copy_from_slice(&[0, 255, 0, 255, 0, 0, 0, 0, 9, 9, 9, 255]);
+        host.ram[0x40..0x4c].copy_from_slice(&[255, 0, 255, 0, 0, 0, 0, 0, 255, 9, 9, 9]);
         host.ram[0x4c..0x58].fill(9);
         // A 4 x 2 packed 4:2:2 video plane, every pair the same red.
         for row in host.ram[0x80..0x90].as_chunks_mut::<4>().0 {
@@ -982,9 +983,9 @@ mod tests {
             ..Screen::default()
         };
         // A red video pair, and an OSD layer still holding two opaque blue
-        // pixels (blue, green, red, alpha).
+        // pixels (alpha, blue, green, red).
         host.ram[0x20..0x24].copy_from_slice(&[81, 81, 90, 240]);
-        host.ram[0x80..0x88].copy_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255]);
+        host.ram[0x80..0x88].copy_from_slice(&[255, 255, 0, 0, 255, 255, 0, 0]);
         let write = |out: &mut Output, host: &mut Screen, offset: u64, value: u32| {
             out.write(
                 &mut Cx::new(host, 0, 0, 0),
