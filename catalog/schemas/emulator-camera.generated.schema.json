@@ -233,6 +233,11 @@
           "const": "camera-raw",
           "description": "The camera's own linear light per site, relative to the declared\nscene's camera-space radiance.",
           "type": "string"
+        },
+        {
+          "const": "daylight",
+          "description": "Display-referred sRGB of a scene lit by daylight, turned into the\ncamera's own light with the body's declared color matrix.",
+          "type": "string"
         }
       ]
     },

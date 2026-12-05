@@ -148,6 +148,9 @@ pub fn sensor_image(
             Some(schema::SensorImageLight::CameraRaw) => {
                 fujimod_emulator_boot::xpp::SensorImageLight::CameraRaw
             }
+            Some(schema::SensorImageLight::Daylight) => {
+                fujimod_emulator_boot::xpp::SensorImageLight::Daylight
+            }
         },
     })
 }
@@ -363,6 +366,15 @@ mod tests {
                 .unwrap()
                 .light,
             fujimod_emulator_boot::xpp::SensorImageLight::CameraRaw
+        );
+        let daylight = camera(serde_json::json!({"path": "scene.ppm", "light": "daylight"}));
+        assert_eq!(
+            request(&daylight, &directory)
+                .unwrap()
+                .sensor_image
+                .unwrap()
+                .light,
+            fujimod_emulator_boot::xpp::SensorImageLight::Daylight
         );
         let missing = request(&camera(serde_json::json!({"path": "none.png"})), &directory);
         std::fs::remove_dir_all(&directory).unwrap();

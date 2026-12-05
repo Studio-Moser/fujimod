@@ -370,6 +370,7 @@ fn identity(request: &Request, plan: &Plan) -> Result<String, OpenError> {
         part(match image.light {
             fujimod_emulator_boot::xpp::SensorImageLight::Rendered => b"rendered",
             fujimod_emulator_boot::xpp::SensorImageLight::CameraRaw => b"camera-raw",
+            fujimod_emulator_boot::xpp::SensorImageLight::Daylight => b"daylight",
         });
         part(&Sha256::digest(&image.rgb));
     }

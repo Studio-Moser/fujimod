@@ -258,8 +258,35 @@ impl Run for Live {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_until, schedule_key_edge};
+    use super::{firmware_key, run_until, schedule_key_edge};
     use std::collections::{BTreeMap, VecDeque};
+
+    #[test]
+    fn the_xt20_window_presses_its_rear_buttons_through_the_key_ladder() {
+        let selection = fujimod_catalog::reference::ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xt20-211")
+            .unwrap();
+        for id in [
+            "menu_ok_button",
+            "disp_back_button",
+            "quick_menu_button",
+            "selector_up_button",
+            "selector_down_button",
+            "selector_left_button",
+            "selector_right_button",
+        ] {
+            assert!(
+                matches!(
+                    firmware_key(&selection, id),
+                    Some(fujimod_emulator_boot::application::KeyWire::Analog(_))
+                ),
+                "{id}"
+            );
+        }
+        // A control whose catalog behavior names no firmware key.
+        assert!(firmware_key(&selection, "lens_release_button").is_none());
+    }
 
     #[test]
     fn window_clicks_hold_each_key_and_space_its_presses() {

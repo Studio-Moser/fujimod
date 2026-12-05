@@ -65,11 +65,11 @@
             "pins": [
               {
                 "port": 1,
-                "pin": 2
+                "pin": 4
               },
               {
                 "port": 1,
-                "pin": 3
+                "pin": 5
               }
             ],
             "rest_phase": 2
@@ -82,11 +82,11 @@
             "pins": [
               {
                 "port": 1,
-                "pin": 4
+                "pin": 2
               },
               {
                 "port": 1,
-                "pin": 5
+                "pin": 3
               }
             ],
             "rest_phase": 2
@@ -95,8 +95,9 @@
       ],
       "limits": [
         "Command-dial edge pacing comes from the emulator, not from camera measurement: on the stock REC X-T20 2.11 graph board the dial poller 0xc8f440 runs every 120000 board ticks (2.5 ms at 48 MHz; 13 entries over 6M executed instructions, deltas 115447..124850, median 119945), and it posts a step after one stable poll (descriptor field +0x14 = 1 at 0xf7a584), so each declared phase edge is held for 240000 ticks, two poll periods.",
-        "One firmware step is one full Gray cycle (0xc8fb80 forms 2*A+B from bank 1 bits 2/3 and 4/5; table 0xf7a668 front, 0xf7a64c rear posts 0x25/0x3d for 0->1 and 0x24/0x3c for 1->0). Edges per physical detent are not measured, so the model steps in firmware steps and claims no detent count.",
-        "The declared rest phase 2 (A high, B low) is the power-on GPIO bank 1 word 0x1014; one capture held bits 3/5 high instead, so the dial's physical rest position is not established."
+        "One firmware step is one full Gray cycle (0xc8fb80 forms 2*A+B from bank 1 bits 2/3 and 4/5; table 0xf7a668 for bits 2/3 posts CMD_RIGHT/CMD_LEFT (0x25/0x24) and 0xf7a64c for bits 4/5 posts CMD2_R/CMD2_L (0x3d/0x3c) for 0->1 and 1->0). Edges per physical detent are not measured, so the model steps in firmware steps and claims no detent count.",
+        "The declared rest phase 2 (A high, B low) is the power-on GPIO bank 1 word 0x1014; one capture held bits 3/5 high instead, so the dial's physical rest position is not established.",
+        "Bits 4/5 are the front dial and bits 2/3 the rear: in the stock REC menu on the emulator (2026-11-30), steps on bits 2/3 move the highlight one item and steps on bits 4/5 page the menu, and the owner's manual (p. 8-9, 20) gives the front dial menu tabs and pages and the rear dial menu items. This matches the X-T3, whose CMD keys are the rear dial and CMD2 keys the front. Not confirmed on a camera."
       ]
     },
     "reset_inputs": {
@@ -293,6 +294,21 @@
               764,
               168
             ]
+          },
+          "daylight": {
+            "basis": "Declared approximation. color_matrix is the X-T20's D65 color matrix as LibRaw lists it (src/tables/colordata.cpp, one entry for the X-T2 and X-T20, the matrices Adobe's DNG converter uses), not measured on this camera. Through it a white surface lit by sRGB daylight reads 0.436:1:0.620 per site, near the 0.405:1:0.73 measured on the camera's neutral targets under daylight (2026-11-05), and on an emulated daylight grey card the firmware's AUTO white balance programs 698/302/499 (2.31:1:1.65), within 3% of the 2.29:1:1.61 that renders it neutral; the still develops it at R=G=B. white (0.59 of full scale) is chosen, not measured: with it the middle grey patches of an emulated still of a color chart develop within 0.1 stop of their own values under the firmware's defaults (PROVIA, AUTO white balance). The still read-out does not follow the firmware's exposure, so white stands for a correctly metered exposure.",
+            "color_matrix": [
+              11434,
+              -4948,
+              -1210,
+              -3746,
+              12042,
+              1903,
+              -666,
+              1479,
+              5235
+            ],
+            "white": 9666
           }
         }
       },
@@ -821,6 +837,86 @@
       "kind": "control"
     },
     {
+      "id": "controls-gpio-0-0",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 0,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-gpio-0-1",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 1,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-gpio-0-14",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 14,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-gpio-0-15",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 0,
+          "pin": 15,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-gpio-11-5",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 11,
+          "pin": 5,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-adc-1",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 1
+        }
+      ]
+    },
+    {
+      "id": "controls-adc-3",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 3
+        }
+      ]
+    },
+    {
       "id": "controls-adc-4",
       "kind": "control",
       "signals": [
@@ -831,25 +927,45 @@
       ]
     },
     {
-      "id": "controls-encoder-front",
+      "id": "controls-adc-6",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 6
+        }
+      ]
+    },
+    {
+      "id": "controls-adc-7",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 7
+        }
+      ]
+    },
+    {
+      "id": "controls-contacts-10-9-10-10",
       "kind": "control",
       "signals": [
         {
           "kind": "gpio",
-          "port": 1,
-          "pin": 2,
+          "port": 10,
+          "pin": 9,
           "active_level": true
         },
         {
           "kind": "gpio",
-          "port": 1,
-          "pin": 3,
+          "port": 10,
+          "pin": 10,
           "active_level": true
         }
       ]
     },
     {
-      "id": "controls-encoder-rear",
+      "id": "controls-encoder-front",
       "kind": "control",
       "signals": [
         {
@@ -862,6 +978,24 @@
           "kind": "gpio",
           "port": 1,
           "pin": 5,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "controls-encoder-rear",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 2,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 3,
           "active_level": true
         }
       ]
