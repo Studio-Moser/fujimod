@@ -5,16 +5,16 @@ import type { EraseModel } from './views/erase';
 import type {
   LibArea,
   LibBody,
-  LibCell,
   LibChrome,
   LibFlip,
   LibGridEntry,
   LibModel,
-  LibOverlay,
   LibRight,
   LibRing,
   LibThumb,
 } from './views/lib';
+import { thumbCell, type LibCell } from './views/cell';
+import { monthCells } from './views/month';
 import type { PickerModel } from './views/picker';
 import type { PurgeModel } from './views/purge';
 import type { SecEntry, ViewRow } from './views/parts';
@@ -673,7 +673,7 @@ export class PlaybackEngine {
 
   reset(): void {
     this.stopMovie();
-    this.OPT.theme = 'playback-fuji';
+    this.OPT.theme = 'playback-black';
     this.OPT.layout = 'tabs';
     this.OPT.railHide = false;
     this.OPT.hudStyle = 'soft';
@@ -726,6 +726,18 @@ export class PlaybackEngine {
     }
     if (this.S.keyMode === 'MIDDLE') return fr[Math.floor(fr.length / 2)];
     return fr[0];
+  }
+
+  /** Show a change made to the photos from outside the screen, as the
+   * Collection's actions make. */
+  changed(): void {
+    this.refresh();
+    const p = this.st.photo;
+    if (p?.erased) {
+      const next = this.live().at(-1) ?? null;
+      this.st.photo = next && next.group && this.gOn(next.group) ? this.keyOf(next.group) : next;
+    }
+    this.render('');
   }
 
   refresh(): void {
@@ -810,13 +822,6 @@ export class PlaybackEngine {
 
   private fCls(on: boolean): string {
     return on ? (this.rowBarAnim ? ' f bmv' : ' f') : '';
-  }
-
-  private marksHtml(p: Photo): string {
-    const pop = p === this.badgePopPhoto ? ' bpop' : '';
-    if (p.rejected) return `<span class="rej${pop}" aria-label="Reject">${ICONS.x()}</span>`;
-    if (p.picked) return `<span class="pick${pop}" aria-label="Picked">${ICONS.check()}</span>`;
-    return '';
   }
 
   private starsHtml(n: number): string {
@@ -2164,7 +2169,7 @@ export class PlaybackEngine {
         { label: 'RATING', value: rateVal, cls: rates.length > 1 ? 'muted' : '', a: 'rate' },
         { label: 'PROTECT', value: prot ? 'ON' : 'OFF', a: 'protect', noChev: nc },
         {
-          label: 'RAW CONVERSION',
+          label: 'EDIT',
           value: hasRaw ? key.recipe : 'NO RAW',
           cls: hasRaw ? '' : 'muted',
           a: 'raw',
@@ -2200,7 +2205,7 @@ export class PlaybackEngine {
       { label: 'RATE GROUP', value: rateVal, cls: rates.length > 1 ? 'muted' : '', a: 'rate' },
       { label: 'PROTECT GROUP', value: prot ? 'ON' : 'OFF', a: 'protect', noChev: nc },
       {
-        label: 'RAW CONVERT ALL',
+        label: 'EDIT ALL',
         value: hasRaw ? key.recipe : 'NO RAW',
         cls: hasRaw ? '' : 'muted',
         a: 'raw',
@@ -2257,7 +2262,7 @@ export class PlaybackEngine {
           ]
         : [
             {
-              label: 'RAW CONVERSION',
+              label: 'EDIT',
               value: canRaw ? p.recipe : 'NO RAW',
               cls: canRaw ? '' : 'muted',
               a: 'raw',
@@ -2511,8 +2516,9 @@ export class PlaybackEngine {
     };
   }
 
-  private infoModel(p: Photo): SingleModel {
-    const page = this.st.infoPage || 0;
+  /** A frame's info pages, RECIPE, CAMERA and FILE, as the camera's info
+   * display lists them. */
+  infoPages(p: Photo): readonly { name: string; rows: readonly (readonly [string, string])[] }[] {
     const [expMode, meter] = (p.mode || 'A · MULTI').split(' · ');
     const flNum = parseInt(p.fl, 10) || 35;
     const flEq = Math.round(flNum * 1.5);
@@ -2520,7 +2526,7 @@ export class PlaybackEngine {
     const isLong = p.ss.includes('"');
     const gAll = p.group ? this.gFrames(p.group) : null;
     const dev = p.developedSummary;
-    const pages: readonly { name: string; rows: readonly (readonly [string, string])[] }[] = [
+    return [
       {
         name: 'RECIPE',
         rows: [
@@ -2559,7 +2565,7 @@ export class PlaybackEngine {
         name: 'FILE',
         rows: [
           ['FILE', `DSCF${String(p.no).padStart(4, '0')}`],
-          ['FOLDER', '100_FUJI'],
+          ['FOLDER', `${p.folder ?? 100}_FUJI`],
           ['SIZE', '6000×4000'],
           ['ASPECT', '3:2 L'],
           ['QUALITY', `${p.jpeg ? 'F' : ''}${p.jpeg && p.raw ? '+' : ''}${p.raw ? 'RAW' : ''}`],
@@ -2576,6 +2582,11 @@ export class PlaybackEngine {
         ],
       },
     ];
+  }
+
+  private infoModel(p: Photo): SingleModel {
+    const page = this.st.infoPage || 0;
+    const pages = this.infoPages(p);
     const defaults = new Set(['0', 'OFF', 'AUTO', 'DR100', 'PROVIA', 'NO', '—', 'SINGLE']);
     const G = this.st.inGroup && p.type !== 'movie' ? this.st.inGroup : null;
     const gk = p.group && this.gOn(p.group) ? p.group : null;
@@ -2648,71 +2659,20 @@ export class PlaybackEngine {
     g: { layers: boolean; small: boolean; tiny: boolean },
   ): LibCell {
     const p = this.itemPhoto(it);
-    const info = this.S.info;
-    const softUnpicked = Boolean(it.unpicked);
-    const overlays: LibOverlay[] = [];
-    const fold = it.stack && !g.layers ? (g.tiny ? 10 : 14) : 0;
-    if (info !== 'OFF' && !g.tiny) {
-      if (it.stack) {
-        const fr = this.gFrames(it.stack);
-        const np = fr.filter((f) => f.picked).length;
-        overlays.push({
-          pos: 'left:5px;bottom:5px',
-          badge: true,
-          icon: ICONS.stack('#fff', 13),
-          span: `${info === 'ALL' && !g.small ? `${it.stack.short} ` : ''}${fr.length}`,
-        });
-        if (np) {
-          overlays.push(
-            info === 'ALL' && !g.small
-              ? {
-                  pos: 'right:5px;top:5px',
-                  badge: true,
-                  aria: `${np} picked`,
-                  icon: ICONS.check('#38d18f', 12),
-                  span: String(np),
-                }
-              : { pos: `right:${g.layers ? 6 : 18}px;top:5px`, dot: '#26ba7b' },
-          );
-        }
-      } else {
-        if (p.type === 'movie') {
-          overlays.push({
-            pos: 'left:5px;bottom:5px',
-            badge: true,
-            text: g.small ? 'MOV' : `MOV ${fmtDur(p.dur)}`,
-          });
-        }
-        if (softUnpicked && !g.small) {
-          overlays.push({ pos: 'left:5px;bottom:5px', badge: true, text: 'UNPICKED' });
-        }
-        if (g.small || info === 'MARKS') {
-          if (p.rejected) overlays.push({ pos: 'right:5px;top:5px', dot: '#e0444e' });
-          else if (p.picked) overlays.push({ pos: 'right:5px;top:5px', dot: '#26ba7b' });
-        } else {
-          const m = this.marksHtml(p);
-          if (m) overlays.push({ pos: 'right:5px;top:5px', marks: m });
-          else if (softUnpicked) overlays.push({ pos: 'right:5px;top:5px', open: true });
-        }
-        if (p.rating && info === 'ALL' && !g.small) {
-          overlays.push({ pos: 'left:5px;top:5px', badge: true, text: `★${p.rating}` });
-        }
-      }
-    } else if (g.tiny && info !== 'OFF' && !it.stack && (p.picked || p.rejected)) {
-      overlays.push({
-        pos: 'right:3px;top:3px;transform:scale(.8)',
-        dot: p.rejected ? '#e0444e' : '#26ba7b',
-      });
-    }
-    return {
+    return thumbCell(
+      {
+        photo: p,
+        stack: it.stack ? { short: it.stack.short, frames: this.gFrames(it.stack) } : null,
+        info: this.S.info,
+        layers: g.layers,
+        small: g.small,
+        tiny: g.tiny,
+        unpicked: it.unpicked,
+        pop: p === this.badgePopPhoto,
+      },
       w,
       h,
-      scene: sceneHtml(p, 'inset:0'),
-      layers: Boolean(it.stack && g.layers),
-      dim: (p.rejected && !it.stack) || softUnpicked,
-      fold,
-      overlays,
-    };
+    );
   }
 
   private gridBody(
@@ -3106,29 +3066,7 @@ export class PlaybackEngine {
       } else {
         const days = this.daysWithPhotos();
         L.dcur = Math.max(0, Math.min(L.dcur, days.length - 1));
-        const counts: Record<number, number> = {};
-        this.live().forEach((p) => {
-          const d = dayOf(p.abs);
-          counts[d] = (counts[d] ?? 0) + 1;
-        });
-        const cells: Extract<LibBody, { kind: 'calendar' }>['cells'][number][] = [];
-        for (let i = 0; i < 42; i++) {
-          const d = i - 5;
-          const has = counts[d] ?? 0;
-          const rep = has
-            ? (this.live()
-                .filter((p) => dayOf(p.abs) === d)
-                .at(-1) ?? null)
-            : null;
-          cells.push({
-            day: has ? days.indexOf(d) : null,
-            inMonth: d >= 1 && d <= 30,
-            scene: rep ? sceneHtml(rep, 'inset:0') : null,
-            date: d,
-            count: has,
-            focus: Boolean(has && days[L.dcur] === d && !L.rail),
-          });
-        }
+        const cells = monthCells(this.live(), L.rail ? null : (days[L.dcur] ?? null));
         body = {
           kind: 'calendar',
           top: A.top + 8,

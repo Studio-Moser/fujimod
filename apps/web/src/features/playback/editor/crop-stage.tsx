@@ -1,43 +1,53 @@
 /* The whole straightened photo with its crop over a dimmed outside, the
    crop's handles and the chosen framing guideline. A drag inside moves the
    crop; a drag on a corner sizes it. */
-import { For } from 'solid-js';
+import { For, createSignal } from 'solid-js';
 
 import { ASPECTS, PHOTO_H, PHOTO_W, fitted, moved, type Crop } from './crop';
 import './crop-stage.css';
 import { GuideLines, type GuideId } from './guides';
 import type { Film, RecipeValues } from './model';
 import { Picture, type Shot } from './picture';
+import { Screen } from '../../../design/kit/screen';
+import type { Rect } from './screen';
 
-const SCREEN_W = 720;
-const SCREEN_H = 480;
-/** How much of the stage the whole photo takes. */
-const STAGE = 0.84;
+/** The room the stage keeps around the whole photo for the handles. */
+const HANDLE_ROOM = 14;
 
 type Handle = 'move' | 'nw' | 'ne' | 'se' | 'sw';
 
 export function CropStage(props: {
   crop: Crop;
   guide: GuideId;
-  /** The stage's left edge on the screen; it fills the rest. */
-  left: number;
+  /** The stage on the screen. */
+  area: Rect;
+  /** A band at the area's foot the frame stays clear of. */
+  foot?: number;
   film: Film;
   recipe: RecipeValues;
   filmOnly: boolean;
   shot: Shot;
   set: (crop: Crop) => void;
 }) {
-  const crop = () => props.crop;
-  const fit = () => (SCREEN_W - props.left) / SCREEN_W;
+  /* A drag moves the crop here and sets it once, as the finger lifts: one
+     edit, and one step to undo, for the whole drag. */
+  const [dragged, setDragged] = createSignal<Crop | null>(null);
+  const crop = () => dragged() ?? props.crop;
+  /** Where the whole frame fits: the area above its foot. */
+  const area = () => ({ ...props.area, h: props.area.h - (props.foot ?? 0) });
   const odd = () => crop().turns % 2 === 1;
-  /* The stage turns with the crop's quarter turns; turned on its side it is
-     scaled to stay on the screen. */
-  const s = () => STAGE * (odd() ? Math.min(SCREEN_W / SCREEN_H, SCREEN_H / SCREEN_W) : 1);
+  /* The whole photo fits the stage, on its side after an odd quarter turn. */
+  const s = () => {
+    const a = area();
+    const w = a.w - 2 * HANDLE_ROOM;
+    const h = a.h - 2 * HANDLE_ROOM;
+    return odd() ? Math.min(w / PHOTO_H, h / PHOTO_W) : Math.min(w / PHOTO_W, h / PHOTO_H);
+  };
   const frame = () => {
     const c = crop();
     return {
-      left: SCREEN_W / 2 + (c.x - 0.5) * PHOTO_W * s() - (c.w * PHOTO_W * s()) / 2,
-      top: SCREEN_H / 2 + (c.y - 0.5) * PHOTO_H * s() - (c.h * PHOTO_H * s()) / 2,
+      left: area().w / 2 + (c.x - 0.5) * PHOTO_W * s() - (c.w * PHOTO_W * s()) / 2,
+      top: area().h / 2 + (c.y - 0.5) * PHOTO_H * s() - (c.h * PHOTO_H * s()) / 2,
       width: c.w * PHOTO_W * s(),
       height: c.h * PHOTO_H * s(),
     };
@@ -61,7 +71,7 @@ export function CropStage(props: {
     const d = delta((event.clientX - drag.x) / drag.scale, (event.clientY - drag.y) / drag.scale);
     const start = drag.start;
     if (drag.handle === 'move') {
-      props.set(moved(start, d.x, d.y));
+      setDragged(moved(start, d.x, d.y));
       return;
     }
     /* A corner: the opposite corner stays where it was. */
@@ -76,7 +86,7 @@ export function CropStage(props: {
       if (hFromW >= h) h = hFromW;
       else w = (h * PHOTO_H * r) / PHOTO_W;
     }
-    props.set(
+    setDragged(
       fitted({
         ...start,
         w,
@@ -90,11 +100,17 @@ export function CropStage(props: {
     event.stopPropagation();
     const target = event.currentTarget as HTMLElement;
     target.setPointerCapture(event.pointerId);
-    const stage = target.closest('.crop-stage') as HTMLElement | null;
-    const scale = stage ? stage.getBoundingClientRect().width / SCREEN_W : 1;
+    /* The stage's holder is not turned, so its width gives the page's scale. */
+    const holder = target.closest('.crop-stage')?.parentElement;
+    const scale = holder ? holder.getBoundingClientRect().width / area().w : 1;
     drag = { handle, x: event.clientX, y: event.clientY, start: crop(), scale };
   };
-  const end = () => (drag = undefined);
+  const end = () => {
+    drag = undefined;
+    const done = dragged();
+    if (done) props.set(done);
+    setDragged(null);
+  };
   const handlers = (handle: Handle) => ({
     onPointerDown: begin(handle),
     onPointerMove: onMove,
@@ -103,18 +119,15 @@ export function CropStage(props: {
   });
   return (
     <div
-      class="absolute top-0 overflow-hidden bg-black"
-      style={{ left: `${props.left}px`, right: '0', height: `${SCREEN_H}px` }}
+      class="absolute overflow-hidden bg-black"
+      style={{
+        left: `${props.area.x}px`,
+        top: `${props.area.y}px`,
+        width: `${props.area.w}px`,
+        height: `${props.area.h}px`,
+      }}
     >
-      <div
-        class="absolute left-0 origin-top-left"
-        style={{
-          width: `${SCREEN_W}px`,
-          height: `${SCREEN_H}px`,
-          top: `${(SCREEN_H - SCREEN_H * fit()) / 2}px`,
-          transform: `scale(${fit()})`,
-        }}
-      >
+      <div class="absolute inset-x-0 top-0" style={{ height: `${area().h}px` }}>
         <div
           class="crop-stage absolute inset-0"
           style={{ transform: `rotate(${crop().turns * 90}deg) scaleX(${crop().flip ? -1 : 1})` }}
@@ -125,15 +138,18 @@ export function CropStage(props: {
               width: `${PHOTO_W}px`,
               height: `${PHOTO_H}px`,
               'transform-origin': `${PHOTO_W / 2}px ${PHOTO_H / 2}px`,
-              transform: `translate(${(SCREEN_W - PHOTO_W) / 2}px, ${(SCREEN_H - PHOTO_H) / 2}px) scale(${s()}) rotate(${crop().angle}deg)`,
+              transform: `translate(${(area().w - PHOTO_W) / 2}px, ${(area().h - PHOTO_H) / 2}px) scale(${s()}) rotate(${crop().angle}deg)`,
             }}
           >
-            <Picture
-              film={props.film}
-              recipe={props.recipe}
-              filmOnly={props.filmOnly}
-              shot={props.shot}
-            />
+            {/* The whole photo at its own size; the stage scales it. */}
+            <Screen value={() => ({ w: PHOTO_W, h: PHOTO_H })}>
+              <Picture
+                film={props.film}
+                recipe={props.recipe}
+                filmOnly={props.filmOnly}
+                shot={props.shot}
+              />
+            </Screen>
           </div>
           <div
             class="crop-frame"

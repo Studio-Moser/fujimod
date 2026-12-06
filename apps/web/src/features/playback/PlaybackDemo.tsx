@@ -1,4 +1,4 @@
-import { createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, For, onSettled, Show } from 'solid-js';
 import { getRequestEvent } from '@solidjs/web';
 import { Confirmation } from '../../design/confirmation';
 import {
@@ -12,7 +12,12 @@ import {
   type PlaybackThemeId,
 } from '../../design/themes';
 import { ThemedScreen } from '../../design/kit/theme';
+import { sheetPushesBack, type Rect } from './editor/screen';
 import { EditorSheets, sheetOpen } from './editor/sheets';
+import { Collection } from './desk/Collection';
+import { DeskFrame } from './desk/DeskFrame';
+import { deskLayout, deviceWindow, paneScreen, type Device } from './desk/layout';
+import './desk/desk.css';
 import {
   SPLIT,
   activeRawFrame,
@@ -26,6 +31,7 @@ import {
 } from './editor/model';
 import { isFullFrame } from './editor/crop';
 import { developFrameToDataUrl } from './editor/picture';
+import { CAMERA_SCREEN, type ScreenSize } from '../../design/kit/screen';
 import { UnifiedEditor } from './editor/unified-editor';
 import {
   DEFAULT_EDITOR_AUX,
@@ -49,10 +55,9 @@ import {
   type ExitPromptAction,
 } from './editor-bridge';
 import { CameraBack, type Binding } from '../../design/camera-back';
-import * as x70 from '../../../devices/x70';
-import x70Controls from '../../../../../catalog/bodies/x70/controls.json';
-import type { PhysicalControls } from 'fujimod';
+import type { ControlNode } from '@fujimod/emulator-ui/ui/layout';
 import { PlaybackEngine } from './engine';
+import { fno } from './sample-card';
 import { followTour, hintSlotKey, TOUR_STEPS, type TourStepId } from './tour';
 import {
   CUSTOM_SLOTS,
@@ -110,9 +115,8 @@ const LAYOUT_OPTIONS: readonly { readonly v: LayoutMode; readonly label: string 
 
 /** The theme names a URL's ?theme= may use besides the theme ids. */
 const THEME_ALIASES: Readonly<Record<string, PlaybackThemeId>> = {
-  fuji: 'playback-fuji',
-  default: 'playback',
-  focal: 'playback',
+  black: 'playback-black',
+  embossed: 'playback-embossed',
   glass: 'playback-glass',
 };
 
@@ -122,10 +126,31 @@ const urlTheme = (name: string): PlaybackThemeId | undefined =>
 /** The editor takes the editor's own look: its theme beside each playback
  * theme, in PLAY COLOR. */
 const EDITOR_THEMES: Readonly<Record<PlaybackThemeId, EditorThemeId>> = {
-  playback: 'embossed',
-  'playback-fuji': 'black',
+  'playback-embossed': 'embossed',
+  'playback-black': 'black',
   'playback-glass': 'glass',
 };
+
+/** CAMERA shows the camera's screen; the others open the library and the
+ * editor across the window as that device shows them. */
+type DisplayMode = 'camera' | Device;
+const DISPLAY_OPTIONS: readonly { readonly v: DisplayMode; readonly label: string }[] = [
+  { v: 'camera', label: 'CAMERA' },
+  { v: 'phone', label: 'PHONE' },
+  { v: 'tablet', label: 'TABLET' },
+  { v: 'desktop', label: 'DESKTOP' },
+];
+const DISPLAY_MODES = new Set<string>(DISPLAY_OPTIONS.map((o) => o.v));
+
+/** The DISPLAY switch's height above a device's window. */
+const SWITCH_BAR = 40;
+
+const place = (r: Rect) => ({
+  left: `${r.x}px`,
+  top: `${r.y}px`,
+  width: `${r.w}px`,
+  height: `${r.h}px`,
+});
 
 const HUD_OPTIONS: readonly { readonly v: HudStyleMode; readonly label: string }[] = [
   { v: 'soft', label: 'Soft shadow' },
@@ -190,24 +215,97 @@ const ORDER_OPTIONS: readonly { readonly v: OrderMode; readonly label: string }[
   { v: 'TOP', label: 'Top' },
 ];
 
-/** The X70's back, and what each of its controls sends here. The front dial
- * and AF-L have no key on the back; the legend and keyboard reach them. */
-const BACK = x70.panel.layout.filter((node) => node.className === 'back');
+const key = (id: string, face: string[]): ControlNode => ({
+  kind: 'control',
+  id,
+  variant: 'key',
+  face,
+});
+
+/** Every control playback answers: both dials, AF-L and AE-L, Q and Fn, the
+ * pad, PLAY, ERASE and DISP/BACK. */
+const BACK: readonly ControlNode[] = [
+  {
+    kind: 'grid',
+    className: 'back',
+    children: [
+      {
+        kind: 'column',
+        className: 'dials',
+        children: [
+          {
+            kind: 'command',
+            caption: 'FRONT DIAL',
+            bindings: { left: 'front_dial.decrease', right: 'front_dial.increase' },
+          },
+          {
+            kind: 'row',
+            className: 'pair',
+            children: [key('af_lock', ['AF-L']), key('ae_lock', ['AE-L'])],
+          },
+          {
+            kind: 'row',
+            className: 'pair',
+            children: [key('q', ['Q']), key('fn', ['Fn'])],
+          },
+          {
+            kind: 'row',
+            className: 'pair',
+            children: [
+              { kind: 'control', id: 'play', variant: 'key', icon: 'playback' },
+              { kind: 'control', id: 'erase', variant: 'key', icon: 'delete' },
+            ],
+          },
+        ],
+      },
+      {
+        kind: 'column',
+        className: 'pad',
+        children: [
+          {
+            kind: 'command',
+            caption: 'REAR DIAL',
+            bindings: {
+              left: 'rear_dial.decrease',
+              center: 'rear_dial.press',
+              right: 'rear_dial.increase',
+            },
+          },
+          {
+            kind: 'dpad',
+            face: ['MENU', 'OK'],
+            bindings: {
+              up: 'selector.up',
+              down: 'selector.down',
+              left: 'selector.left',
+              right: 'selector.right',
+              center: 'menu_ok',
+            },
+          },
+          key('disp_back', ['DISP', 'BACK']),
+        ],
+      },
+    ],
+  },
+];
 const BINDINGS: Readonly<Record<string, Binding<KeyCode>>> = {
+  'front_dial.decrease': { key: 'fl' },
+  'front_dial.increase': { key: 'fr' },
+  'rear_dial.decrease': { key: 'rl' },
+  'rear_dial.increase': { key: 'rr' },
+  'rear_dial.press': { key: 'rp' },
   'selector.up': { key: 'up' },
   'selector.down': { key: 'down' },
   'selector.left': { key: 'left' },
   'selector.right': { key: 'right' },
-  menu_ok_button: { key: 'ok' },
-  'command_control.decrease': { key: 'rl' },
-  'command_control.increase': { key: 'rr' },
-  'command_control.press': { key: 'rp' },
-  disp_back_button: { key: 'back' },
-  playback_button: { key: 'play' },
-  delete_button: { key: 'erase', hold: 'eraseLong' },
-  quick_menu_button: { key: 'q', hold: 'qLong' },
-  af_ae_lock_button: { key: 'ael' },
-  wifi_button: { key: 'fn' },
+  menu_ok: { key: 'ok' },
+  af_lock: { key: 'afl' },
+  ae_lock: { key: 'ael' },
+  q: { key: 'q', hold: 'qLong' },
+  fn: { key: 'fn' },
+  play: { key: 'play' },
+  erase: { key: 'erase', hold: 'eraseLong' },
+  disp_back: { key: 'back' },
 };
 
 export function PlaybackDemo() {
@@ -229,7 +327,6 @@ export function PlaybackDemo() {
   const [doneIds, setDoneIds] = createSignal<readonly TourStepId[]>([]);
   const [pulsedKey, setPulsedKey] = createSignal<KeyCode | null>(null);
 
-  const [editorState, setEditorState] = createSignal<UnifiedState | null>(null);
   const [editorAux, setEditorAux] = createSignal<EditorAuxState>({ ...DEFAULT_EDITOR_AUX });
   const [editorToast, setEditorToast] = createSignal<string | null>(null);
   const [editorStepped, setEditorStepped] = createSignal<'slider' | 'tape'>('slider');
@@ -237,6 +334,9 @@ export function PlaybackDemo() {
   let editorToastTimer: ReturnType<typeof setTimeout> | undefined;
   let customSlotRecipes: Partial<Record<CustomSlot, SavedRecipe>> = {};
   let latestEditor: UnifiedState | null = null;
+  /** A tablet or desktop window's own keys (its grid and calendar), ahead of
+   * playback's. */
+  let deskKeys: ((k: KeyCode) => boolean) | null = null;
   let latestAux: EditorAuxState = { ...DEFAULT_EDITOR_AUX };
 
   const flashEditorToast = (msg: string, ms = 2200) => {
@@ -397,18 +497,20 @@ export function PlaybackDemo() {
       slot,
       summary,
     });
-    void developFrameToDataUrl(ed.film, ed.recipe, ed.filmOnly, ed.crop, frame).then((dataUrl) => {
-      engine.applyPhotoVersion(saved ?? sourcePhoto, {
-        versions,
-        activeVersion: activeIdx,
-        dataUrl,
-        recipeName,
-        film,
-        slot,
-        summary,
-        silent: true,
-      });
-    });
+    void developFrameToDataUrl(ed.film, ed.recipe, ed.filmOnly, ed.crop, frame, ed.shotCrop).then(
+      (dataUrl) => {
+        engine.applyPhotoVersion(saved ?? sourcePhoto, {
+          versions,
+          activeVersion: activeIdx,
+          dataUrl,
+          recipeName,
+          film,
+          slot,
+          summary,
+          silent: true,
+        });
+      },
+    );
   };
 
   const closeEditor = () => {
@@ -528,16 +630,18 @@ export function PlaybackDemo() {
     const film = editorFilmSim(ed);
     const summary = summarizeDevelopedRecipe(ed);
     const slot = ed.slot;
-    void developFrameToDataUrl(ed.film, ed.recipe, ed.filmOnly, ed.crop, frame).then((dataUrl) => {
-      const created = engine.addDevelopedPhoto(sourcePhoto, {
-        dataUrl,
-        recipeName,
-        film,
-        slot,
-        summary,
-      });
-      flashEditorToast(`CREATED DSCF${String(created.no).padStart(4, '0')}.JPG · ADDED TO CARD`);
-    });
+    void developFrameToDataUrl(ed.film, ed.recipe, ed.filmOnly, ed.crop, frame, ed.shotCrop).then(
+      (dataUrl) => {
+        const created = engine.addDevelopedPhoto(sourcePhoto, {
+          dataUrl,
+          recipeName,
+          film,
+          slot,
+          summary,
+        });
+        flashEditorToast(`CREATED DSCF${String(created.no).padStart(4, '0')}.JPG · ADDED TO CARD`);
+      },
+    );
   };
 
   const handleCreateBatch = (ed: UnifiedState, frames: RawFrame[], label: string) => {
@@ -559,7 +663,14 @@ export function PlaybackDemo() {
           editorSourcePhotos.find((p) => p.no === frame.photoNo) ??
           editorSourcePhotos[i] ??
           engine.st.photo;
-        const dataUrl = await developFrameToDataUrl(ed.film, ed.recipe, ed.filmOnly, i + 1, frame);
+        const dataUrl = await developFrameToDataUrl(
+          ed.film,
+          ed.recipe,
+          ed.filmOnly,
+          i + 1,
+          frame,
+          ed.shotCrop,
+        );
         if (ed.versioned && sourcePhoto) {
           const baseVers = toPhotoEditVersions(
             frame.versions ?? ed.versions ?? [],
@@ -677,7 +788,7 @@ export function PlaybackDemo() {
     {
       onOpenEditor: openEditorFromRequest,
       onKeyIntercept: (k) => {
-        if (!latestEditor) return false;
+        if (!latestEditor) return deskKeys?.(k) ?? false;
         pressKey(k, true);
         return true;
       },
@@ -688,9 +799,15 @@ export function PlaybackDemo() {
   const initUrl =
     getRequestEvent()?.request.url ??
     (typeof window !== 'undefined' ? window.location.href : undefined);
+  /* What the link opens: the page is rendered without it (ahead of time, on
+     the site), so it is applied once the page is in the browser. */
+  let linkDisplay: DisplayMode | null = null;
+  let linkEditor: UnifiedState | null = null;
   if (initUrl) {
     try {
       const params = new URL(initUrl).searchParams;
+      const qDisplay = params.get('display');
+      if (qDisplay && DISPLAY_MODES.has(qDisplay)) linkDisplay = qDisplay as DisplayMode;
       const qTheme = params.get('theme');
       const themed = qTheme ? urlTheme(qTheme) : undefined;
       if (themed) engine.OPT.theme = themed;
@@ -715,7 +832,10 @@ export function PlaybackDemo() {
         engine.OPT.groupEditMode = qEditMode;
       }
       const qEditor = params.get('editor');
-      if (qEditor === '1' || qEditor === 'raw' || qEditor === 'live') {
+      if (
+        typeof window !== 'undefined' &&
+        (qEditor === '1' || qEditor === 'raw' || qEditor === 'live')
+      ) {
         const p = engine.st.photo;
         let initEd: UnifiedState;
         if (qEditor === 'live' || !p || p.type === 'movie') {
@@ -759,20 +879,112 @@ export function PlaybackDemo() {
             focus: { kind: 'raw', item: initEd.versioned ? 'version' : 'strip' },
           };
         }
-        latestEditor = initEd;
-        setEditorState(initEd);
-        const devIdx = TOUR_STEPS.findIndex((s) => s.id === 'develop');
-        if (devIdx >= 0) setTourIdx(devIdx);
+        linkEditor = initEd;
       }
     } catch {
       /* ignore malformed URLs */
     }
   }
 
+  const [editorState, setEditorState] = createSignal<UnifiedState | null>(null);
   const [snap, setSnap] = createSignal<UiSnapshot>(
     buildCombinedSnapshot(engine.snapshot(), latestEditor, latestAux),
   );
   const [scale, setScale] = createSignal(1);
+  const [display, setDisplay] = createSignal<DisplayMode>('camera');
+  /** The browser window, measured once the page is in it; LARGE waits for it. */
+  const [windowSize, setWindowSize] = createSignal<ScreenSize | null>(null);
+  /** A phone, tablet or desktop window: its size, how far it is shrunk to
+   * fit the browser window, and its panes. */
+  const desk = () => {
+    const d = display();
+    const win = windowSize();
+    if (d === 'camera' || !win) return null;
+    const { size, fit } = deviceWindow(d, { w: win.w, h: win.h - SWITCH_BAR });
+    return { size, fit, layout: deskLayout(d, size, Boolean(editorState())) };
+  };
+  const editorScreen = () => {
+    const k = desk();
+    return k?.layout.editor ? paneScreen(k.layout.editor, k.layout.scale) : CAMERA_SCREEN;
+  };
+  /** Bumped whenever the library changes, for the Collection. */
+  const [libraryTick, setLibraryTick] = createSignal(0);
+  const libraryChanged = () => {
+    engine.changed();
+    setLibraryTick(libraryTick() + 1);
+  };
+  const editPhoto = (p: Photo) => {
+    engine.focusPhoto(p);
+    engine.openEditorForCurrent();
+  };
+  /** The frame being converted, for a window's title bar. */
+  const editorTitle = () => {
+    snap();
+    const p = engine.st.photo;
+    if (!p) return '';
+    return `${fno(p)} · DSCF${String(p.no).padStart(4, '0')}.${p.raw ? 'RAF' : 'JPG'} · ${p.ss} ${p.f} ${p.iso}`;
+  };
+  /** Playback's single view, drawn larger in a pane of a window. Touch
+   * works as on the camera's screen; a pointer gets arrows to the frames
+   * either side, and BACK shows while there is something to leave. */
+  const photoPane = (r: Rect) => {
+    const fit = () => Math.min(r.w / 720, r.h / 480);
+    const theme = () =>
+      themeDeclarations(snap().options.theme, THEMES[snap().options.theme].accent, GLASS_DEFAULT);
+    const st = () => (snap(), engine.st);
+    const single = () => st().view === 'single';
+    const tap = (k: KeyCode) => (event: MouseEvent) => {
+      event.stopPropagation();
+      pressKey(k);
+    };
+    return (
+      <div class="pb-desk-pane picture" style={place(r)}>
+        <div
+          class={screenClass()}
+          ref={(el) => requestAnimationFrame(() => engine.mount(el))}
+          role="img"
+          aria-label="Camera screen"
+          style={`${theme()} left: ${(r.w - 720 * fit()) / 2}px; top: ${(r.h - 480 * fit()) / 2}px; transform: scale(${fit()});`}
+        />
+        <div class="pb-photo-controls" style={theme()}>
+          <Show when={!single() || st().inGroup}>
+            <div class="k-chips pb-photo-back">
+              <button type="button" class="k-chip" onClick={tap('back')}>
+                ‹ BACK
+              </button>
+            </div>
+          </Show>
+          <Show when={single()}>
+            <button
+              type="button"
+              class="k-chip pb-step"
+              data-side="left"
+              aria-label="Previous"
+              onClick={tap('left')}
+            >
+              ◀
+            </button>
+            <button
+              type="button"
+              class="k-chip pb-step"
+              data-side="right"
+              aria-label="Next"
+              onClick={tap('right')}
+            >
+              ▶
+            </button>
+          </Show>
+        </div>
+      </div>
+    );
+  };
+  /* Playback's screens move into a device's window and back to the
+     camera's screen. */
+  let deskShown = false;
+  createEffect(display, (d) => {
+    if (d !== 'camera') deskShown = true;
+    else if (deskShown) requestAnimationFrame(() => screenEl && engine.mount(screenEl));
+  });
 
   const updateScale = () => {
     if (!boxEl) return;
@@ -801,6 +1013,19 @@ export function PlaybackDemo() {
       if (!gone && screenEl) engine.mount(screenEl);
     });
     updateScale();
+    const updateWindow = () => setWindowSize({ w: window.innerWidth, h: window.innerHeight });
+    // Signals written while the page settles do not take; apply just after.
+    requestAnimationFrame(() => {
+      updateWindow();
+      if (linkDisplay) setDisplay(linkDisplay);
+      if (linkEditor) {
+        setEditorSync(linkEditor);
+        setSnap(buildCombinedSnapshot(engine.snapshot(), linkEditor, latestAux));
+        const devIdx = TOUR_STEPS.findIndex((s) => s.id === 'develop');
+        if (devIdx >= 0) setTourIdx(devIdx);
+      }
+    });
+    window.addEventListener('resize', updateWindow);
 
     let observer: ResizeObserver | undefined;
     if (boxEl && typeof ResizeObserver !== 'undefined') {
@@ -810,6 +1035,7 @@ export function PlaybackDemo() {
     return () => {
       gone = true;
       observer?.disconnect();
+      window.removeEventListener('resize', updateWindow);
       if (hintEraseHoldTimer) clearTimeout(hintEraseHoldTimer);
       if (hintQHoldTimer) clearTimeout(hintQHoldTimer);
       if (pulseTimer) clearTimeout(pulseTimer);
@@ -818,6 +1044,111 @@ export function PlaybackDemo() {
       engine.unmount();
     };
   });
+
+  const displaySwitch = () => (
+    <span class="seg">
+      <For each={DISPLAY_OPTIONS}>
+        {(item) => (
+          <button
+            type="button"
+            aria-pressed={display() === item.v ? 'true' : 'false'}
+            onClick={(e) => blurAnd(e, () => setDisplay(item.v))}
+          >
+            {item.label}
+          </button>
+        )}
+      </For>
+    </span>
+  );
+
+  const editorHost = () => (
+    <Show when={editorState()}>
+      {(ed) => (
+        <div
+          class="pb-editor-host"
+          style={{
+            width: `${editorScreen().w}px`,
+            height: `${editorScreen().h}px`,
+            transform: `scale(${desk()?.layout.scale ?? scale()})`,
+          }}
+        >
+          <ThemedScreen
+            theme={EDITOR_THEMES[snap().options.theme]}
+            accent={SWATCHES[DEFAULT_ACCENTS.play]}
+            size={editorScreen()}
+            class="absolute inset-0"
+          >
+            <div
+              class={`k-page ${sheetOpen(ed()) && sheetPushesBack(editorScreen()) ? 'k-under-sheet' : ''}`}
+            >
+              <UnifiedEditor
+                s={ed()}
+                set={updateEditorState}
+                leave={requestExitEditor}
+                stepped={editorStepped()}
+                panelHidden={editorAux().panelHidden}
+                previewZoom={editorAux().previewZoom}
+                previewPan={editorAux().previewPan}
+                onPreviewViewport={(zoom, pan) => {
+                  const nextAux: EditorAuxState = {
+                    ...latestAux,
+                    previewZoom: zoom,
+                    previewPan: pan,
+                  };
+                  setEditorSync(latestEditor, nextAux);
+                  setSnap(buildCombinedSnapshot(engine.snapshot(), latestEditor, nextAux));
+                }}
+                onCreateJpeg={(frame) => handleCreateJpeg(ed(), frame)}
+                onCreateBatch={(frames, label) => handleCreateBatch(ed(), frames, label)}
+                onSelectVersion={(idx) => {
+                  const nextEd = selectVersion(ed(), idx);
+                  setEditorSync(nextEd);
+                  setSnap(buildCombinedSnapshot(engine.snapshot(), nextEd, latestAux));
+                }}
+                onNewVersion={() => {
+                  const nextEd = forkNewVersion(ed());
+                  setEditorSync(nextEd);
+                  setSnap(buildCombinedSnapshot(engine.snapshot(), nextEd, latestAux));
+                }}
+              />
+            </div>
+            <EditorSheets s={ed()} update={updateEditorState} />
+          </ThemedScreen>
+          <Show when={editorAux().exitPrompt}>
+            {(prompt) => {
+              const isQuick = () => prompt().kind === 'quick';
+              const opts = () => activePromptOptions(ed(), prompt());
+              return (
+                <Confirmation
+                  title={isQuick() ? 'VARIANT ACTIONS' : 'UNSAVED EDITS'}
+                  message={
+                    isQuick()
+                      ? 'Fork a new variant, save this recipe to the custom slot, apply across the group, or revert to original.'
+                      : 'Export a JPEG, save this recipe to the custom slot, or discard your tweaks before returning to Playback.'
+                  }
+                  actions={opts().map((o) => ({ label: o.label }))}
+                  focused={prompt().focus}
+                  dark={snap().options.theme !== 'playback-glass'}
+                  onSelect={(i) => {
+                    const chosen = opts()[i];
+                    if (chosen) runExitAction(ed(), chosen.id, isQuick());
+                  }}
+                  onCancel={() => runExitAction(ed(), 'cancel', isQuick())}
+                />
+              );
+            }}
+          </Show>
+          <Show when={editorToast()}>
+            {(msg) => (
+              <div class="pb-ed-toast" role="status">
+                {msg()}
+              </div>
+            )}
+          </Show>
+        </div>
+      )}
+    </Show>
+  );
 
   const screenClass = () => {
     const o = snap().options;
@@ -851,6 +1182,7 @@ export function PlaybackDemo() {
     if (!fromTour && tourPlaying()) stopTourPlayback();
     if (withPulse) pulseButton(k);
     const ed = latestEditor;
+    if (!ed && deskKeys?.(k)) return;
     if (ed) {
       const prevCombined = snap();
       const res = dispatchEditorKey(ed, k, latestAux);
@@ -1079,7 +1411,7 @@ export function PlaybackDemo() {
         tourCleanup = restoreStart;
         scrollToScene('iv', 'Scrolling to the 8-frame sunset interval stack…');
         key(950, 'ok', 'Press MENU/OK on any stack or photo for Playback Actions.');
-        key(1700, 'down', 'Step down through Protect, RAW Conversion, and Load Recipe…');
+        key(1700, 'down', 'Step down through Protect, Edit, and Load Recipe…');
         key(550, 'down');
         key(550, 'down');
         key(1400, 'ok', 'Open LOAD RECIPE TO SHOOT to save Velvia Sunset to any C1–C7 slot.');
@@ -1263,32 +1595,32 @@ export function PlaybackDemo() {
         });
         step(2100, () => {
           engine.setOption('hudStyle', prevHud);
-          setTourCaption('Custom Settings Editor — Fuji dark theme.');
-          engine.setOption('theme', 'playback-fuji');
+          setTourCaption('Custom Settings Editor — BLACK.');
+          engine.setOption('theme', 'playback-black');
           pressKey('q', true, true);
         });
         step(2300, () => {
-          setTourCaption('Custom Settings Editor — Focal theme.');
-          engine.setOption('theme', 'playback');
+          setTourCaption('Custom Settings Editor — EMBOSSED.');
+          engine.setOption('theme', 'playback-embossed');
         });
         step(2300, () => {
-          setTourCaption('Custom Settings Editor — Glass theme (OpenVG alpha + hairlines).');
+          setTourCaption('Custom Settings Editor — GLASS.');
           engine.setOption('theme', 'playback-glass');
         });
         step(2400, () => {
           closeEditor();
         });
         step(1000, () => {
-          setTourCaption('Library grid — Fuji dark theme.');
-          engine.setOption('theme', 'playback-fuji');
+          setTourCaption('Library grid — BLACK.');
+          engine.setOption('theme', 'playback-black');
           pressKey('rl', true, true);
         });
         step(2300, () => {
-          setTourCaption('Library grid — Focal theme.');
-          engine.setOption('theme', 'playback');
+          setTourCaption('Library grid — EMBOSSED.');
+          engine.setOption('theme', 'playback-embossed');
         });
         step(2300, () => {
-          setTourCaption('Library grid — Glass theme.');
+          setTourCaption('Library grid — GLASS.');
           engine.setOption('theme', 'playback-glass');
         });
         step(2500, () => {
@@ -1420,6 +1752,7 @@ export function PlaybackDemo() {
 
       <div class="pb-lockup">
         <div class="pb-screen-col">
+          <div class="pb-display-bar">{displaySwitch()}</div>
           <div class={`pb-bezel${snap().options.screenSize !== 'fit' ? ' sized' : ''}`}>
             <div class="pb-screen-box" ref={(el) => (boxEl = el)} style={{ width: boxWidth() }}>
               <div
@@ -1429,84 +1762,7 @@ export function PlaybackDemo() {
                 aria-label="Camera screen"
                 style={screenStyle()}
               />
-              <Show when={editorState()}>
-                {(ed) => (
-                  <div class="pb-editor-host" style={{ transform: `scale(${scale()})` }}>
-                    <ThemedScreen
-                      theme={EDITOR_THEMES[snap().options.theme]}
-                      accent={SWATCHES[DEFAULT_ACCENTS.play]}
-                      class="absolute inset-0"
-                    >
-                      <div class={`k-page ${sheetOpen(ed()) ? 'k-under-sheet' : ''}`}>
-                        <UnifiedEditor
-                          s={ed()}
-                          set={updateEditorState}
-                          leave={requestExitEditor}
-                          stepped={editorStepped()}
-                          panelHidden={editorAux().panelHidden}
-                          previewZoom={editorAux().previewZoom}
-                          previewPan={editorAux().previewPan}
-                          onPreviewViewport={(zoom, pan) => {
-                            const nextAux: EditorAuxState = {
-                              ...latestAux,
-                              previewZoom: zoom,
-                              previewPan: pan,
-                            };
-                            setEditorSync(latestEditor, nextAux);
-                            setSnap(
-                              buildCombinedSnapshot(engine.snapshot(), latestEditor, nextAux),
-                            );
-                          }}
-                          onCreateJpeg={(frame) => handleCreateJpeg(ed(), frame)}
-                          onCreateBatch={(frames, label) => handleCreateBatch(ed(), frames, label)}
-                          onSelectVersion={(idx) => {
-                            const nextEd = selectVersion(ed(), idx);
-                            setEditorSync(nextEd);
-                            setSnap(buildCombinedSnapshot(engine.snapshot(), nextEd, latestAux));
-                          }}
-                          onNewVersion={() => {
-                            const nextEd = forkNewVersion(ed());
-                            setEditorSync(nextEd);
-                            setSnap(buildCombinedSnapshot(engine.snapshot(), nextEd, latestAux));
-                          }}
-                        />
-                      </div>
-                      <EditorSheets s={ed()} update={updateEditorState} />
-                    </ThemedScreen>
-                    <Show when={editorAux().exitPrompt}>
-                      {(prompt) => {
-                        const isQuick = () => prompt().kind === 'quick';
-                        const opts = () => activePromptOptions(ed(), prompt());
-                        return (
-                          <Confirmation
-                            title={isQuick() ? 'VARIANT ACTIONS' : 'UNSAVED EDITS'}
-                            message={
-                              isQuick()
-                                ? 'Fork a new variant, save this recipe to the custom slot, apply across the group, or revert to original.'
-                                : 'Export a JPEG, save this recipe to the custom slot, or discard your tweaks before returning to Playback.'
-                            }
-                            actions={opts().map((o) => ({ label: o.label }))}
-                            focused={prompt().focus}
-                            dark={snap().options.theme !== 'playback-glass'}
-                            onSelect={(i) => {
-                              const chosen = opts()[i];
-                              if (chosen) runExitAction(ed(), chosen.id, isQuick());
-                            }}
-                            onCancel={() => runExitAction(ed(), 'cancel', isQuick())}
-                          />
-                        );
-                      }}
-                    </Show>
-                    <Show when={editorToast()}>
-                      {(msg) => (
-                        <div class="pb-ed-toast" role="status">
-                          {msg()}
-                        </div>
-                      )}
-                    </Show>
-                  </div>
-                )}
-              </Show>
+              <Show when={display() === 'camera'}>{editorHost()}</Show>
             </div>
           </div>
 
@@ -1575,13 +1831,101 @@ export function PlaybackDemo() {
         <div class="pb-back" role="group" aria-label="Camera controls">
           <CameraBack
             layout={BACK}
-            controls={x70Controls as PhysicalControls}
             bindings={BINDINGS}
             mark={(k) => ctlClass('', k) || undefined}
             send={sendBackKey}
           />
         </div>
       </div>
+
+      <Show when={desk()}>
+        {(k) => (
+          <div class="pb-large">
+            <div class="pb-large-bar">{displaySwitch()}</div>
+            <div class="pb-large-stage">
+              <div
+                class="pb-desk"
+                style={{
+                  width: `${k().size.w * k().fit}px`,
+                  height: `${k().size.h * k().fit}px`,
+                }}
+              >
+                <div
+                  class="pb-desk-window"
+                  style={{
+                    width: `${k().size.w}px`,
+                    height: `${k().size.h}px`,
+                    transform: `scale(${k().fit})`,
+                  }}
+                >
+                  <Show
+                    when={!k().layout.stacked}
+                    fallback={
+                      <>
+                        <Show when={k().layout.center}>{(r) => photoPane(r())}</Show>
+                        <Show when={k().layout.collection}>
+                          {(r) => (
+                            <div class="pb-desk-pane collection" style={place(r())}>
+                              <div
+                                class="pb-desk-scaled"
+                                style={{ transform: `scale(${k().layout.scale})` }}
+                              >
+                                <ThemedScreen
+                                  theme={EDITOR_THEMES[snap().options.theme]}
+                                  accent={SWATCHES[DEFAULT_ACCENTS.play]}
+                                  class="pb-screen"
+                                  size={paneScreen(r(), k().layout.scale)}
+                                >
+                                  <Collection
+                                    lib={engine}
+                                    tick={() => (snap(), libraryTick())}
+                                    focused={() => (libraryTick(), snap(), engine.st.photo)}
+                                    size={paneScreen(r(), k().layout.scale)}
+                                    show={(p) => engine.focusPhoto(p)}
+                                    edit={editPhoto}
+                                    changed={libraryChanged}
+                                    toast={(text) => engine.toast(text, 2200)}
+                                  />
+                                </ThemedScreen>
+                              </div>
+                            </div>
+                          )}
+                        </Show>
+                      </>
+                    }
+                  >
+                    <ThemedScreen
+                      theme={EDITOR_THEMES[snap().options.theme]}
+                      accent={SWATCHES[DEFAULT_ACCENTS.play]}
+                      class="pb-screen"
+                      size={k().size}
+                    >
+                      <DeskFrame
+                        engine={engine}
+                        tick={() => (snap(), libraryTick())}
+                        layout={k().layout}
+                        editing={Boolean(editorState())}
+                        editorTitle={editorTitle()}
+                        photo={photoPane}
+                        keys={(handler) => (deskKeys = handler)}
+                        changed={libraryChanged}
+                        edit={editPhoto}
+                      />
+                    </ThemedScreen>
+                  </Show>
+                  <Show when={k().layout.editor}>
+                    {(r) => (
+                      <div class="pb-desk-pane" style={place(r())}>
+                        {editorHost()}
+                      </div>
+                    )}
+                  </Show>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Show>
 
       <div class="pb-opts">
         <section class="opt-card">

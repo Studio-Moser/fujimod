@@ -1,5 +1,5 @@
-/* The controls fill the width under the screen: keys at the left, the dials
-   and pad on the right, under the thumb, as on the camera. */
+/* The controls under the screen: the front dial and keys at the left, the rear
+   dial and pad on the right, under the thumb. */
 .camera-back {
   -webkit-user-select: none;
   user-select: none;
@@ -40,26 +40,32 @@
   }
 }
 
+/* The two halves stay together, centered under the screen. */
 .camera-back-back {
   display: flex;
-  justify-content: space-between;
+  justify-content: center;
   align-items: flex-start;
-  gap: 12px;
+  gap: 24px;
 }
 
-/* The keys two to a row, so all of them fit beside the dials. */
-.camera-back-side-keys {
-  display: grid;
-  grid-template-columns: repeat(2, auto);
-  gap: 14px 12px;
-  justify-items: center;
-}
-
-.camera-back-clusters {
+.camera-back-column {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
+}
+
+.camera-back-row {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+
+/* A pair of keys spans its column. */
+.camera-back-pair {
+  align-self: stretch;
+  justify-content: space-between;
+  padding: 0 9%;
 }
 
 .camera-back-caption {

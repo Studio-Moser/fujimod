@@ -5,8 +5,6 @@ import { Confirmation } from '../../../design/confirmation';
 import { Chevron } from '../../../design/controls';
 import { DETAIL } from '../../../design/materials';
 import {
-  PICTURE_LEFT,
-  PICTURE_WIDTH,
   activeFilmEntry,
   applyReflectModalChoice,
   applySwitchModalChoice,
@@ -19,6 +17,8 @@ import {
   type Typing,
   type UnifiedState,
 } from './model';
+import { useScreen } from '../../../design/kit/screen';
+import { editorLayout } from './screen';
 
 /* ---- WB SHIFT 19x19 2D grid ------------------------------------------------------ */
 
@@ -96,6 +96,8 @@ export function ShiftGrid(props: {
 export const RAW_STRIP_BAND = 96;
 export function RawStrip(props: { s: UnifiedState; update: (s: UnifiedState) => void }) {
   const s = () => props.s;
+  const screen = useScreen();
+  const view = () => editorLayout(screen(), false).view;
   const focused = () => {
     const f = s().focus;
     return f.kind === 'raw' && f.item === 'strip';
@@ -106,14 +108,15 @@ export function RawStrip(props: { s: UnifiedState; update: (s: UnifiedState) => 
   const offset = () => {
     const pad = 8;
     const end = (s().crop - 1) * (w() + gap()) + w();
-    return pad - Math.max(0, end - (PICTURE_WIDTH - pad * 2));
+    return pad - Math.max(0, end - (view().w - pad * 2));
   };
   return (
     <div
       class="absolute top-0 overflow-hidden"
       style={{
-        left: `${PICTURE_LEFT}px`,
-        width: `${PICTURE_WIDTH}px`,
+        left: `${view().x}px`,
+        top: `${view().y}px`,
+        width: `${view().w}px`,
         height: `${RAW_STRIP_BAND}px`,
         background: 'linear-gradient(rgb(0 0 0 / 0.72), rgb(0 0 0 / 0))',
       }}
