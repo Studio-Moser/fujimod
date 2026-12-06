@@ -2,7 +2,7 @@
 
 The playback demo (`src/features/playback/`) and the custom settings editor
 (`src/docs/design/custom-settings-editor/`) become one prototype: playback is
-home, and RAW CONVERSION on a frame opens the editor on that frame. Both
+home, and EDIT on a frame opens the editor on that frame. Both
 follow the [interface guidelines](HIG.md); this is how the one kit under them
 is built and the order the work goes in. Neither prototype is the precedent;
 where they differ, the choice below takes the better of the two.
@@ -77,7 +77,10 @@ the room it has:
 - Places are tabs across the top, a rail at the side, or a filmstrip.
 - A Question is the camera's message plate with buttons, or a list of rows.
 - A Legend is a footer bar inside a menu and chips at the corner over a
-  picture.
+  picture. A tap on either half of a pair's keycap presses that half's key.
+- A menu has three rooms: the camera's full screen, a column beside a
+  picture, and a pane of a tablet or desktop window, the densest, which a
+  pointer reaches.
 - On an iPad or a desktop, a Collection, a Picture and its Editors are panes
   side by side; on the camera they are one screen at a time.
 
@@ -225,15 +228,75 @@ found.
 ## Larger displays
 
 A DISPLAY switch beside the theme chooses CAMERA, one screen at a time with
-the camera's keys, or LARGE, a tablet or desktop window used by touch and
-pointer.
+the camera's keys, or PHONE, TABLET or DESKTOP, a window of that device used
+by touch, pointer and keyboard. Each follows the theme switch like CAMERA
+does. A device opens across the browser window with the switch above it: at
+the window's own size when the window is that kind of device, otherwise at
+the device's own window shrunk to fit, so any device can be reviewed from a
+phone.
 
-- **LARGE puts the Collection beside the camera's screens.** The Collection
-  pane is the library at desk size; beside it, the same screens as on the
-  camera (single view, versions, the editor), drawn larger. Choosing a frame
-  in the Collection shows it there.
-- **Places** are ALL, PICKS and RECENT EDITS, then the SD card's folders, each
-  with its count.
+Larger displays compose the camera's screens; they are not a second, reflowed
+design. The window's size class decides how many panes show, and each pane's
+contents flex to the room it has:
+
+| Size class      | Panes                                        |
+| --------------- | -------------------------------------------- |
+| CAMERA          | One screen, the camera back beneath it       |
+| PHONE           | The photo, the Collection beneath            |
+| TABLET, DESKTOP | Places, grid or photo or calendar, inspector |
+
+- **One model, many views.** The library (frames, versions, picks, ratings,
+  protect, crops, sessions, sorting, selection) is one store. Each screen
+  keeps only its view of it: the frame, scroll, zoom and focus.
+- **One focus.** One pane has the keys at a time; a direction past a pane's
+  edge moves focus to its neighbor through the focus system. Every key means
+  what it means on the camera.
+- **Flex inside a pane.** The picture and the grid fill their pane; the tools
+  column keeps its width and scrolls; text and controls keep the camera's
+  proportions, enlarged.
+- **The editor at desk size comes first.** The editor fills the window: the
+  rail and tools column at the left, the picture filling the rest, developed
+  at the pane's own resolution. Its picture overlays (the caption, legend,
+  crop frame and compare split) sit in the picture pane. Its sheets slide in
+  over the tools column and leave the picture in view; only on the camera's
+  screen, where the column floats over the photo, do they cover the photo
+  and push the editor back. EDIT from playback opens it there. The Collection and the panes beside it follow.
+- **TABLET and DESKTOP are the concepts' frame** (`concepts/library.webp`,
+  `calendar.webp`, `editor.webp`): a title bar naming the place, its counts and
+  the grid's options (STACKED or FLAT, the sort, N PER ROW, SELECT); the places
+  at the left (PLAYBACK, the SD CARD's folders with its free space, CUSTOM
+  SETTINGS C1 to C7); the grid in the middle, which OK turns into the photo,
+  drawn as on the camera, and CALENDAR into a month of day covers; the
+  inspector at the right (the frame, its stars, histogram, exposure, RECIPE,
+  CAMERA and FILE, and Q · THIS FRAME). Editing,
+  the editor takes the middle and the inspector's room; a desktop keeps the
+  places beside it. The frame is drawn at the concepts' 1600-pixel width and
+  scaled to the window. It adds no drawings of its own: the places, the
+  inspector's facts and actions and the day's summary are kit menus in the
+  pane room; the title, its switches and the erase question are
+  kit pieces; the thumbnails and the month are the camera library's own, so
+  a change to how a thumbnail or a day looks shows on the camera and in
+  every window.
+- **One browser, two arrangements.** The place, sorting, selection and the
+  bar's actions are one browser; a phone arranges it as tabs over the
+  thumbnails, a tablet or desktop as the frame.
+- **No camera keys outside CAMERA.** A phone, tablet or desktop window has
+  no legend and no row of the camera's keys; it is used as such a device is.
+  The photo takes touch as the camera's screen does: a swipe to the next
+  frame, a tap for the details, a double tap or a pinch to zoom. A pointer
+  gets arrows at the photo's edges. BACK shows over the photo only while
+  there is something to leave: a zoom, an open group, a drawer. LIBRARY in
+  the title bar returns from the photo to the thumbnails. A keyboard keeps
+  the camera's keys: in the thumbnails the arrows move, ENTER opens, [ ]
+  change the grid size, , . step the place, A picks, X rejects, F flattens
+  stacks, Q edits and ESC shows the photo; [ out of a single photo returns to
+  the thumbnails.
+- **PHONE stacks the photo over the Collection.** Its CALENDAR tab shows the
+  month in place of the thumbnails; a day with frames opens them, and
+  ‹ NOVEMBER over them or the tab returns to the month. On the desktop
+  ‹ NOVEMBER sits in the title bar.
+- **Places** are ALL, PICKS, RECENT EDITS, the CALENDAR's days and REJECTS,
+  then the SD card's folders, each with its count.
 - **Sorting:** newest first, oldest first, file number, or rating. Sorted by
   date, frames keep their session headers.
 - **Selection:** a click chooses one frame; Shift extends to a range and
@@ -358,5 +421,9 @@ behind it as markup rendered from that screen's model.
 5. Playback's pictures: single photo, frame strip, library, calendar, compare,
    zoom and movie.
 6. One shell and one page; EDIT opens the editor.
-7. Larger displays: the same screens as panes side by side, then
-   organization, sorting and file and folder management.
+7. Larger displays: the editor at desk size (its screen size read from its
+   pane instead of fixed at 720 by 480, then the picture developed at the
+   pane's resolution, then the DISPLAY switch); then the library as one
+   store with per-screen views, the pane shell and focus between panes, the
+   Collection beside the Picture, and organization, sorting and file and
+   folder management.

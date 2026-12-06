@@ -11,7 +11,6 @@ import {
   MIX,
   NEUTRAL_KNOTS,
   RAIL,
-  SCROLLER,
   US,
   ZONES,
   ZERO_TILT,
@@ -34,7 +33,9 @@ import {
   type RgbChannel,
   type UnifiedState,
 } from './model';
+import { useScreen } from '../../../design/kit/screen';
 import { DECODE, source, type Shot, type Source } from './picture';
+import { editorLayout } from './screen';
 
 /* ---- Film icon & expand icon ----------------------------------------------------- */
 
@@ -839,13 +840,14 @@ export function ToneGraph(props: {
 
 export function NumbersSheet(props: { s: UnifiedState; update: (s: UnifiedState) => void }) {
   const n = () => props.s.numbers!;
+  const screen = useScreen();
   const size = () => MATRIX_SIZE[n().tool];
   const labels = () => (n().tool === 'mix' ? ['R', 'G', 'B'] : ['Cb', 'Cr']);
   const values = () => matrixCells(props.s.film, n().tool);
   return (
     <div
       class="absolute inset-y-0 z-20 flex flex-col px-[12px] pt-[10px]"
-      style={{ ...COLUMN, left: `${RAIL}px`, width: `${SCROLLER}px` }}
+      style={{ ...COLUMN, left: `${RAIL}px`, width: `${editorLayout(screen(), false).column}px` }}
     >
       <div class="mb-[10px] flex items-center gap-[6px]">
         <button

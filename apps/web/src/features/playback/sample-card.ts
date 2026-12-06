@@ -20,6 +20,9 @@ import type {
 } from './types';
 
 export const pad2 = (n: number): string => String(n).padStart(2, '0');
+/** The sample SD card's month: November 2026, whose first day is the
+ * seventh weekday from Monday. */
+export const SAMPLE_MONTH = { name: 'NOVEMBER', year: 2026, index: 10, days: 30, lead: 6 };
 export const dayOf = (abs: number): number => Math.floor(abs / 86400);
 export const hm = (abs: number): string => {
   const m = Math.floor(abs / 60) % 1440;
@@ -35,7 +38,8 @@ export const sessionHead = (s: Session): string => {
   if (d1 === d2) return `${dayLabel(d1)} · ${hm(s.start)} – ${hm(s.end)}`;
   return `${dayLabel(d1)} ${hm(s.start)} – ${dayLabel(d2)} ${hm(s.end)}`;
 };
-export const fno = (p: Pick<Photo, 'no'>): string => `100-${String(p.no).padStart(4, '0')}`;
+export const fno = (p: Pick<Photo, 'no' | 'folder'>): string =>
+  `${p.folder ?? 100}-${String(p.no).padStart(4, '0')}`;
 export const fmtDur = (s: number): string => `${Math.floor(s / 60)}:${pad2(Math.floor(s % 60))}`;
 export const mb = (list: readonly Photo[]): number =>
   list.reduce((a, p) => a + (p.jpeg ? 13 : 0) + (p.raw ? 24 : 0), 0);
@@ -66,7 +70,7 @@ export function defaultSettings(): CardSettings {
 
 export function defaultOptions(cssPpi = 96): DemoOptions {
   return {
-    theme: 'playback-fuji',
+    theme: 'playback-black',
     layout: 'tabs',
     railHide: false,
     header: true,
