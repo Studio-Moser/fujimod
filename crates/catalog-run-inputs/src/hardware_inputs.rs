@@ -1298,6 +1298,28 @@ pub struct LiveViewFilm {
     /// `linear_rgb`, and the white-balance references act as flat gains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_raw_radiance: Option<CameraRawRadiance>,
+    /// How a caller's ordinary photo, declared as daylight, becomes camera
+    /// raw light: the camera's color matrix and the light of a white surface.
+    /// The converted picture then takes the camera-raw path above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daylight: Option<DaylightPicture>,
+}
+
+/// Declared conversion of a display-referred sRGB photo, lit by daylight, to
+/// the camera's per-site light.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetDaylightPicture"))]
+pub struct DaylightPicture {
+    /// Declared basis.
+    pub basis: String,
+    /// The camera's D65 color matrix, CIE XYZ to camera (R, G, B), row by
+    /// row, in ten-thousandths (the DNG `ColorMatrix` form).
+    pub color_matrix: [i32; 9],
+    /// Light of a white surface's green sites, on the sensor's 16383 scale:
+    /// the exposure a photo's white is read at.
+    pub white: u16,
 }
 
 /// Declared per-site light of the film scene's wall in camera space.
@@ -1342,6 +1364,8 @@ pub struct SensorFrame {
     pub basis: String,
     /// Profile of the declared sensor response.
     pub profile: String,
+    /// X-Trans site (line, sample) the read-out writes at its buffer origin.
+    pub tile_phase: (u8, u8),
 }
 
 /// Declared still development: the register blocks that develop the
@@ -1372,6 +1396,10 @@ pub struct StillDevelopment {
     /// bands and white balance stay the color unit's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<u64>,
+    /// Base of the still YCbCr unit's register block, whose chroma pair and
+    /// luma bands the still development applies in place of the color unit's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ycbcr: Option<u64>,
     /// Declared (R, G, B) white-balance gains at which the scene renders
     /// neutral; the color unit's programmed gains act by their ratio to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5726,6 +5726,12 @@ class ResetCountdownDials(TypedDict, total=False):
     dials: Required[list[ResetCountdownDial]]
 
 
+class ResetDaylightPicture(TypedDict, total=False):
+    basis: Required[str]
+    color_matrix: Required[list[int]]
+    white: Required[int]
+
+
 class ResetDiagnostic(TypedDict, total=False):
     address: NotRequired[int | None]
     name: Required[str]
@@ -5882,6 +5888,7 @@ class ResetLensRegistration(TypedDict, total=False):
 class ResetLiveViewFilm(TypedDict, total=False):
     basis: Required[str]
     camera_raw_radiance: NotRequired[ResetCameraRawRadiance | None]
+    daylight: NotRequired[ResetDaylightPicture | None]
     linear_rgb: Required[list[int]]
     white_balance_reference: Required[list[int]]
 
@@ -6039,6 +6046,7 @@ class ResetSelect(TypedDict, total=False):
 class ResetSensorFrame(TypedDict, total=False):
     basis: Required[str]
     profile: Required[str]
+    tile_phase: Required[tuple[int, int]]
 
 
 class ResetSensorInput(TypedDict, total=False):
@@ -6123,6 +6131,7 @@ class ResetStillDevelopment(TypedDict, total=False):
     source_phase: Required[tuple[int, int]]
     tone: NotRequired[int | None]
     white_balance_reference: NotRequired[list[int] | None]
+    ycbcr: NotRequired[int | None]
 
 
 class ResetStrobe(TypedDict, total=False):

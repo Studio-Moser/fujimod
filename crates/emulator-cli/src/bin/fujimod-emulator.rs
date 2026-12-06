@@ -48,9 +48,9 @@ Run flags: --seconds N (guest time), --wall-seconds N (host time), --instruction
 --mod MANIFEST...,\n\
 --patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic, and for\n\
 X-Processor Pro --sensor-image PPM (a binary P6 picture the sensor sees in place of its declared\n\
-scene; snapshots then need the same picture) with --sensor-light rendered|camera-raw, and for XP5\n\
---manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...], --dump ADDR:LEN[;...],\n\
---hash ADDR:LEN[;...].\n\
+scene; snapshots then need the same picture) with --sensor-light rendered|camera-raw|daylight,\n\
+and for XP5 --manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...],\n\
+--dump ADDR:LEN[;...], --hash ADDR:LEN[;...].\n\
 --gui opens the desktop window connected to the session; on application-profile bodies it also\n\
 takes --load-snapshot, --patch, --quantum, --sensor-image and --sensor-light. A camera's\n\
 snapshot, patch and sensor_image stand in for --load-snapshot, --patch and --sensor-image.\n\

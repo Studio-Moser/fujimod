@@ -3,6 +3,7 @@ use crate::{graph::ProcessorStart, xpp};
 use fujimod_catalog_configuration::{RunEngine, RunInputs};
 use fujimod_catalog_controls::facts::ConfigurationLocation;
 use fujimod_catalog_resolution::ResolvedConfiguration;
+use fujimod_catalog_wiring::DialCounter;
 use fujimod_emulator::board::bus::Mode;
 use fujimod_emulator_controls::Calibration;
 use fujimod_emulator_cpu::Register;
@@ -268,11 +269,14 @@ pub enum KeyWire {
     Analog(fujimod_catalog_wiring::AnalogKey),
     /// One step of a command dial; a press turns it, a release does nothing.
     Dial(fujimod_catalog_wiring::DialStep),
+    /// A switch position read from several GPIO contacts together; a press
+    /// sets every contact, and a release leaves the switch where it is.
+    Contacts(fujimod_catalog_wiring::ContactPattern),
 }
 
 impl KeyWire {
-    /// The direct GPIO contact, single ADC band or command-dial step the catalog
-    /// declares for a key.
+    /// The direct GPIO contact, ADC band, contact pattern or command-dial step
+    /// the catalog declares for a key.
     pub fn resolve(
         selection: &fujimod_catalog::reference::ResolvedSelection,
         name: &str,
@@ -283,9 +287,16 @@ impl KeyWire {
         if let Some(key) = fujimod_catalog_wiring::analog_key(selection, name)? {
             return Ok(Self::Analog(key));
         }
+        if let Some(pattern) = fujimod_catalog_wiring::contact_pattern(selection, name)? {
+            return Ok(Self::Contacts(pattern));
+        }
         fujimod_catalog_wiring::dial_step(selection, name)?
             .map(Self::Dial)
-            .ok_or_else(|| format!("{name} has no declared GPIO contact, ADC band or dial step"))
+            .ok_or_else(|| {
+                format!(
+                    "{name} has no declared GPIO contact, ADC band, contact pattern or dial step"
+                )
+            })
     }
 }
 
@@ -342,6 +353,22 @@ pub fn adc_input(session: &mut Session, channel: u8, sample: u16) -> Result<(), 
         })
 }
 
+/// The sample an ADC channel of an application-profile session reads now.
+fn adc_sample(session: &Session, channel: u8) -> Option<u16> {
+    use fujimod_emulator_devices::capability::AnalogInputs;
+    let node = session
+        .node("xp4-adc")
+        .or_else(|_| session.node("adc"))
+        .ok()?;
+    session
+        .board
+        .inspect_capability::<dyn AnalogInputs, _>(node, |adc| {
+            Ok(adc.samples().get(usize::from(channel)).copied())
+        })
+        .ok()
+        .flatten()
+}
+
 /// Queue `edges` quadrature edges on the command dial wired to a
 /// countdown-timer channel.
 pub fn turn_dial(session: &mut Session, channel: u8, edges: i32) -> Result<(), String> {
@@ -360,18 +387,31 @@ pub fn key_input(session: &mut Session, wire: &KeyWire, pressed: bool) -> Result
                     .calibration
                     .map(|location| LoadedConfiguration::new(session, location))
                     .transpose()?;
-                fujimod_emulator_controls::adc_levels(
+                fujimod_emulator_controls::adc_levels_from(
                     key,
                     calibration.as_ref().map(|c| c as &dyn Calibration),
+                    adc_sample(session, key.channel),
                 )?
             };
             adc_input(session, key.channel, if pressed { down } else { up })
         }
-        // One firmware step is one edge, as the X-T3 discovery inputs declare.
-        KeyWire::Dial(step) if pressed => {
-            turn_dial(session, step.channel, i32::from(step.direction))
-        }
+        KeyWire::Dial(step) if pressed => match &step.counter {
+            // One firmware step is one edge, as the X-T3 discovery inputs declare.
+            DialCounter::Countdown(channel) => {
+                turn_dial(session, *channel, i32::from(step.direction))
+            }
+            // One firmware step is one full Gray cycle, as the X-T20 body's
+            // encoder limits record; edges per physical detent are unmeasured.
+            DialCounter::Encoder(name) => session.rotate(name, i32::from(step.direction)),
+        },
         KeyWire::Dial(_) => Ok(()),
+        KeyWire::Contacts(pattern) if pressed => {
+            for &(port, pin, level) in &pattern.contacts {
+                gpio_input(session, port, pin, level)?;
+            }
+            Ok(())
+        }
+        KeyWire::Contacts(_) => Ok(()),
     }
 }
 
@@ -1092,7 +1132,7 @@ mod tests {
         let error = KeyWire::resolve(&xt3, "CMD_NOWHERE").err().unwrap();
         assert_eq!(
             error,
-            "CMD_NOWHERE has no declared GPIO contact, ADC band or dial step"
+            "CMD_NOWHERE has no declared GPIO contact, ADC band, contact pattern or dial step"
         );
     }
 
