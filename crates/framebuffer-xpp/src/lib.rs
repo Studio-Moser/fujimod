@@ -11,9 +11,9 @@ pub const PACKED_422: u32 = 0x333;
 pub const OUTPUT_SIZE: u64 = 0x014;
 pub const VIDEO_SIZE: u64 = 0x02c;
 pub const VIDEO_BUFFER: u64 = 0x030;
-/// OSD group mode, low 3 bits. X-T20 and X-T2 firmware write 1, with four
-/// bytes per pixel; the X-T20 2.11 output-off path clears these bits like the
-/// other group mode fields. Other modes are not modeled.
+/// OSD group mode, low 3 bits. X-T20 and X-T2 firmware write 1; the X-T20
+/// 2.11 output-off path clears these bits like the other group mode fields.
+/// Other modes are not modeled.
 pub const GROUP_MODE: u64 = 0x200;
 pub const GROUP_MODE_STOCK: u32 = 1;
 /// OSD window enables and window map. Bit `4 * k` enables window k. The high
@@ -352,21 +352,21 @@ mod tests {
         ];
         let black = [0, 0, 0, 255];
         let blue = [0, 0, 255, 255];
-        // Map 0x3210: window 0 on top. Its clear pixel shows the black
+        // Window 0 in slot 0, on top. Its clear pixel shows the black
         // background, not window 1.
-        let ordered = [&windows[..], &[(WINDOW_ENABLE, 0x3210_0011)]].concat();
+        let ordered = [&windows[..], &[(WINDOW_ENABLE, 0x0010_0011)]].concat();
         assert_eq!(
             compose(&ordered, &ram),
             Ok(vec![black, [255, 0, 0, 255], blue, blue])
         );
         // Slots 0 and 1 swapped: window 1 on top.
-        let swapped = [&windows[..], &[(WINDOW_ENABLE, 0x3201_0011)]].concat();
+        let swapped = [&windows[..], &[(WINDOW_ENABLE, 0x0001_0011)]].concat();
         assert_eq!(compose(&swapped, &ram), Ok(vec![blue; 4]));
         // A map that names no window above 0 keeps window 0 on top.
         let zero = [&windows[..], &[(WINDOW_ENABLE, 0x11)]].concat();
         assert_eq!(compose(&zero, &ram), compose(&ordered, &ram));
         // Map nibbles past window 3 are not modeled.
-        let bad = [&windows[..], &[(WINDOW_ENABLE, 0x3214_0011)]].concat();
+        let bad = [&windows[..], &[(WINDOW_ENABLE, 0x0004_0011)]].concat();
         assert_eq!(compose(&bad, &ram), Err(()));
     }
 
