@@ -437,7 +437,10 @@ mod capture_tests {
             (0x14, 0x10000),
             (0x2c, 0x10000),
             (0x30, 0x1000),
-            (0x200, 0x10),
+            // Stock group mode, window 0 enabled, and a window map whose
+            // slot 0 names window 4, which isn't modeled.
+            (0x200, 1),
+            (0x20c, 0x0004_0001),
         ]
         .into_iter()
         .collect();
@@ -474,6 +477,7 @@ mod capture_tests {
             }
         });
         assert_eq!(result.unwrap_err(), "completion unknown");
-        assert_eq!(reads, 3);
+        // Three register ranges, then the first pixel read.
+        assert_eq!(reads, 4);
     }
 }
