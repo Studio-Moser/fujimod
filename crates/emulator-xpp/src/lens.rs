@@ -41,11 +41,16 @@
 //! half press completes, so 0xa9 is taken to be the iris drive; its meaning
 //! is inferred, not decoded. The pin
 //! reaches the interrupt controller through an external interrupt line.
-//! Commands the profile does not answer are answered with 0 and counted.
+//! As in the X-mount model, 0x21 and 0x23 report focus position. Here
+//! the motor travels linearly during the busy cycle. 0x30 reads the ring,
+//! 0x62 drives the iris and 0x22 reports its settled position. Explicit
+//! profile replies take precedence. Other unanswered commands return 0
+//! and are counted.
 //! The lens's delays are declared inputs, not measurements; the lens samples
 //! the power output once per declared poll period.
 use crate::resets::ExternalLines;
 use crate::serial::DiscoveryPort;
+use fujimod_emulator_devices::capability::LensApertureRing;
 use fujimod_emulator_devices::{Cx, Device};
 use fujimod_emulator_ip::socionext::gpio::SharedPins;
 use fujimod_emulator_ip_arm::pl330;
@@ -78,7 +83,7 @@ const DATA_PAGE_BYTES: usize = 0x800;
 /// playback screen never appears. Which of the three moves the lens is not
 /// decoded; 0xa0 carries a data word like a drive and is the last before
 /// the wait, so it is taken to be the move.
-const MOVES: [u32; 4] = [0x40, 0x56, 0xa9, 0xa0];
+const MOVES: [u32; 5] = [0x40, 0x56, 0x62, 0xa9, 0xa0];
 
 fn checksum(word: u32) -> u32 {
     ([7, 12, 17, 22, 27]
@@ -160,6 +165,22 @@ struct Line {
     release_at: Option<u64>,
     released: bool,
     drive_until: Option<u64>,
+    #[serde(default)]
+    focus: u16,
+    #[serde(default)]
+    ring: u16,
+    #[serde(default)]
+    ring_changed: bool,
+    #[serde(default)]
+    iris: u16,
+    #[serde(default)]
+    iris_target: u16,
+    #[serde(default)]
+    focus_target: u16,
+    #[serde(default)]
+    focus_start: u64,
+    #[serde(default)]
+    focus_from: u16,
     poll_at: u64,
     drives: u64,
     unknown: BTreeMap<u32, u64>,
@@ -169,6 +190,7 @@ struct Line {
 /// port's data registers through this window.
 #[derive(Clone)]
 pub struct LensLink {
+    pub(crate) position: Arc<std::sync::atomic::AtomicU16>,
     base: u64,
     link: Arc<Mutex<Link>>,
 }
@@ -180,6 +202,7 @@ impl LensLink {
         let mut link = Link::default();
         link.reset();
         Ok(Self {
+            position: Default::default(),
             base,
             link: Arc::new(Mutex::new(link)),
         })
@@ -214,6 +237,7 @@ impl pl330::Source for LensLink {
 }
 
 pub struct LensPort {
+    position: Arc<std::sync::atomic::AtomicU16>,
     port: DiscoveryPort,
     link: Arc<Mutex<Link>>,
     line: Line,
@@ -256,6 +280,7 @@ impl LensPort {
         Ok(Self {
             port: DiscoveryPort::new(wiring.base)?,
             link: link.link.clone(),
+            position: link.position.clone(),
             line: Line {
                 poll_at: timing.poll,
                 ..Line::default()
@@ -383,15 +408,49 @@ impl LensPort {
                 let id = command(received);
                 if id == PAGE_SIZE {
                     link.page_size = 1 << (received >> 27 & 0xf);
-                } else if MOVES.contains(&id) && self.line.released {
+                } else if MOVES.contains(&id)
+                    && self.line.released
+                    && (id != 0x62 || ring_prime(&self.profile.page))
+                {
+                    if id == 0x62 {
+                        self.line.iris_target = ((received >> 22) & 63) as u16;
+                    }
+                    if id == 0x56 {
+                        self.line.focus_start = cx.now();
+                        self.line.focus_from = self.line.focus;
+                        let target = (received >> 16) as u16;
+                        self.line.focus_target = if ring_prime(&self.profile.page) {
+                            target.min(TRAVEL)
+                        } else {
+                            target
+                        };
+                    }
                     self.line.drives += 1;
                     if self.line.drive_until.is_none() {
                         self.set_ready(cx, false);
                     }
-                    self.line.drive_until = cx.now().checked_add(self.timing.drive);
+                    let duration = if id == 0x56 && ring_prime(&self.profile.page) {
+                        // One nominal drive covers 288 units (about seven drives end to end).
+                        let distance = u64::from(self.line.focus.abs_diff(self.line.focus_target));
+                        self.timing
+                            .drive
+                            .max(distance.saturating_mul(self.timing.drive) / 288)
+                    } else {
+                        self.timing.drive
+                    };
+                    self.line.drive_until = cx.now().checked_add(duration);
                 }
                 let data = match self.profile.replies.get(&id) {
+                    Some(&data) if id == 0x20 && self.line.ring_changed => u32::from(data) | 0x10,
+                    None if id == 0x22 && ring_prime(&self.profile.page) => {
+                        u32::from(self.line.iris) << 8
+                    }
+                    None if id == 0x30 && ring_prime(&self.profile.page) => {
+                        self.line.ring_changed = false;
+                        u32::from(self.line.ring)
+                    }
                     Some(&data) => u32::from(data),
+                    None if matches!(id, 0x21 | 0x23) => u32::from(self.line.focus),
                     None => {
                         *self.line.unknown.entry(id).or_default() += 1;
                         0
@@ -418,7 +477,37 @@ impl LensPort {
         self.pins.lock().unwrap().register(port, register) >> bit & 1 != 0
     }
 }
+// Synthetic ring prime. Other information pages retain the fixed lens model.
+pub(crate) fn ring_prime(page: &[u8]) -> bool {
+    page.get(8..16) == Some(b"FLSGW039")
+}
+pub(crate) const TRAVEL: u16 = 2000;
+const STOPS: [u16; 21] = [
+    0, 17, 20, 22, 25, 28, 32, 35, 40, 45, 50, 56, 64, 71, 80, 90, 100, 110, 130, 140, 160,
+];
+impl LensApertureRing for LensPort {
+    fn aperture_ring(&self) -> Result<u16, String> {
+        Ok(self.line.ring)
+    }
+    fn set_aperture_ring(&mut self, f_tenths: u16) -> Result<(), String> {
+        let ring = STOPS
+            .iter()
+            .position(|&f| f == f_tenths)
+            .ok_or("invalid aperture")? as u16;
+        if ring != self.line.ring {
+            self.line.ring = ring;
+            self.line.ring_changed = true;
+        }
+        Ok(())
+    }
+}
 impl Device for LensPort {
+    fn lens_aperture_ring(&self) -> Option<&(dyn LensApertureRing + 'static)> {
+        ring_prime(&self.profile.page).then_some(self)
+    }
+    fn lens_aperture_ring_mut(&mut self) -> Option<&mut (dyn LensApertureRing + 'static)> {
+        ring_prime(&self.profile.page).then_some(self)
+    }
     fn name(&self) -> &'static str {
         "xpp-lens-port"
     }
@@ -470,6 +559,8 @@ impl Device for LensPort {
                 (false, true) => {
                     self.line = Line {
                         poll_at: self.line.poll_at,
+                        ring: self.line.ring,
+                        ring_changed: self.line.ring != 0,
                         drives: self.line.drives,
                         unknown: std::mem::take(&mut self.line.unknown),
                         ..Line::default()
@@ -489,10 +580,26 @@ impl Device for LensPort {
             self.line.released = true;
             self.set_ready(cx, true);
         }
+        if let Some(end) = self.line.drive_until {
+            if ring_prime(&self.profile.page)
+                && now < end
+                && self.line.focus != self.line.focus_target
+            {
+                let fraction = now.saturating_sub(self.line.focus_start) as f64
+                    / (end - self.line.focus_start) as f64;
+                self.line.focus = (f64::from(self.line.focus_from) * (1. - fraction)
+                    + f64::from(self.line.focus_target) * fraction)
+                    .round() as u16;
+            }
+        }
         if self.line.drive_until.is_some_and(|at| now >= at) {
+            self.line.iris = self.line.iris_target;
+            self.line.focus = self.line.focus_target;
             self.line.drive_until = None;
             self.set_ready(cx, true);
         }
+        self.position
+            .store(self.line.focus, std::sync::atomic::Ordering::Relaxed);
     }
     fn next_deadline(&self, now: u64) -> Option<u64> {
         let closing = self.link.lock().unwrap().closing;
@@ -525,6 +632,8 @@ impl Device for LensPort {
         self.check(&link, &line)?;
         self.port.restore(&value["port"])?;
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
+        self.position
+            .store(line.focus, std::sync::atomic::Ordering::Relaxed);
         self.line = line;
         Ok(())
     }
@@ -557,6 +666,8 @@ impl Device for LensPort {
         let (link, line): (Link, Line) = saved.decode(self.name())?;
         self.port.restore_checkpoint(&saved.children()[0])?;
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
+        self.position
+            .store(line.focus, std::sync::atomic::Ordering::Relaxed);
         self.line = line;
         Ok(())
     }
@@ -566,7 +677,15 @@ impl Device for LensPort {
 }
 impl LensPort {
     fn check(&self, link: &Link, line: &Line) -> Result<(), String> {
-        if !line.poll_at.is_multiple_of(self.timing.poll) || link.page_size > 1 << 15 {
+        if usize::from(line.ring) >= STOPS.len()
+            || line.iris > 63
+            || line.iris_target > 63
+            || line
+                .drive_until
+                .is_some_and(|end| line.focus_start >= end && line.focus != line.focus_target)
+            || !line.poll_at.is_multiple_of(self.timing.poll)
+            || link.page_size > 1 << 15
+        {
             return Err("Invalid lens checkpoint".into());
         }
         Ok(())
@@ -614,6 +733,7 @@ mod tests {
     }
     fn data(lens: &LensPort) -> LensLink {
         LensLink {
+            position: lens.position.clone(),
             base: lens.wiring.base,
             link: lens.link.clone(),
         }
@@ -626,6 +746,57 @@ mod tests {
         let back = data.read(BASE + RECEIVE, 4).unwrap();
         write(lens, h, BASE + TRANSFER, 0);
         u32::from_be_bytes(back.try_into().unwrap())
+    }
+
+    #[test]
+    fn ring_changes_are_reported_once_and_the_iris_moves_only_on_command() {
+        let (mut lens, _) = lens();
+        assert!(lens.lens_aperture_ring().is_none());
+        lens.profile.page[11] = b'G';
+        let mut h = TestHost::new();
+        lens.line.released = true;
+        assert!(lens.set_aperture_ring(55).is_err());
+        lens.set_aperture_ring(56).unwrap();
+        let saved = lens.checkpoint().unwrap();
+        lens.set_aperture_ring(0).unwrap();
+        lens.restore_checkpoint(&saved).unwrap();
+        let mut command = |id: u32| {
+            transfer(&mut lens, &mut h, seal(id << 6));
+            transfer(&mut lens, &mut h, seal(ACK | id << 6));
+            lens.link.lock().unwrap().word >> 16
+        };
+        assert_eq!(command(0x20), 0x310);
+        assert_eq!(command(0x30), 11);
+        assert_eq!(command(0x20), 0x300);
+        assert_eq!(command(0x22), 0);
+        transfer(&mut lens, &mut h, seal(10 << 22 | 0x62 << 6));
+        assert_eq!(lens.line.iris, 0);
+        advance(&mut lens, &mut h, 50);
+        assert_eq!(lens.line.iris, 10);
+        lens.set_aperture_ring(0).unwrap();
+        assert!(lens.line.ring_changed);
+        assert_eq!(lens.aperture_ring().unwrap(), 0);
+        let mut invalid = lens.save();
+        invalid["line"]["ring"] = serde_json::json!(21);
+        assert!(lens.restore(&invalid).is_err());
+    }
+
+    #[test]
+    fn a_sweep_publishes_intermediate_positions_and_rewinds_with_the_lens() {
+        let (mut lens, _) = lens();
+        lens.profile.page[11] = b'G';
+        let mut h = TestHost::new();
+        lens.line.released = true;
+        transfer(&mut lens, &mut h, seal(576 << 16 | 0x56 << 6));
+        advance(&mut lens, &mut h, 50);
+        let midway = lens.checkpoint().unwrap();
+        let data_position = lens.position.clone();
+        let read = || data_position.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read(), 288);
+        advance(&mut lens, &mut h, 100);
+        assert_eq!(read(), 576);
+        lens.restore_checkpoint(&midway).unwrap();
+        assert_eq!(read(), 288);
     }
 
     #[test]
@@ -734,11 +905,18 @@ mod tests {
         assert!(!pins.lock().unwrap().input(14, 1));
         advance(&mut lens, &mut h, 1110);
         assert!(pins.lock().unwrap().input(14, 1));
-        transfer(&mut lens, &mut h, seal(0x56 << 6));
+        transfer(&mut lens, &mut h, seal(123 << 16 | 0x56 << 6));
+        let moving = lens.checkpoint().unwrap();
+        assert_eq!(lens.line.focus, 0);
         assert!(!pins.lock().unwrap().input(14, 1));
         advance(&mut lens, &mut h, 1160);
         assert!(pins.lock().unwrap().input(14, 1));
         assert_eq!(lens.line.drives, 1);
+        assert_eq!(lens.line.focus, 123);
+        lens.restore_checkpoint(&moving).unwrap();
+        assert_eq!(lens.line.focus, 0);
+        advance(&mut lens, &mut h, 1160);
+        assert_eq!(lens.line.focus, 123);
         // The half-press drive holds the line the same way (after the
         // acknowledge frame that ends the 0x56 transaction).
         transfer(&mut lens, &mut h, seal(ACK | 0x56 << 6));
@@ -760,6 +938,16 @@ mod tests {
         advance(&mut lens, &mut h, 1260);
         assert!(pins.lock().unwrap().input(14, 1));
         assert_eq!(lens.line.drives, 3);
+        transfer(&mut lens, &mut h, seal(ACK | 0xa0 << 6));
+        for id in [0x21, 0x23] {
+            transfer(&mut lens, &mut h, seal(id << 6));
+            transfer(&mut lens, &mut h, seal(ACK | id << 6));
+            assert_eq!(transfer(&mut lens, &mut h, 0), seal(123 << 16 | id << 6));
+            transfer(&mut lens, &mut h, seal(ACK));
+        }
+        write(gpio, &mut h, 0xfff0_c000 + 14 * 0x40 + 4, 0x0001_0000);
+        advance(&mut lens, &mut h, 1270);
+        assert_eq!(lens.line.focus, 0);
     }
 
     #[test]

@@ -976,8 +976,8 @@ fn encoder_nodes(body: &Body, profile: &BodyBoard) -> Result<Vec<Value>, String>
     Ok(out)
 }
 
-fn hex_bytes(text: &str, label: &str) -> Result<Vec<u8>, String> {
-    if !text.len().is_multiple_of(2) {
+pub(crate) fn hex_bytes(text: &str, label: &str) -> Result<Vec<u8>, String> {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
         return Err(format!("{label} is not whole bytes of hexadecimal"));
     }
     (0..text.len())
@@ -2954,7 +2954,7 @@ mod tests {
             named("imaging")["model"]["integration"],
             json!([4, 0x1d, 0x1e])
         );
-        assert_eq!(named("statistics")["model"]["exposure_reference"], 1566);
+        assert_eq!(named("statistics")["model"]["exposure_reference"], 3207);
     }
 
     #[test]

@@ -639,6 +639,14 @@ impl Resolver<'_> {
             (None, _) => {}
         }
         let hardware = hardware.ok_or("Body has no hardware for its lens")?;
+        if self.selection.body.soc_id == "xpp"
+            && hardware
+                .reset_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.lens.is_some())
+        {
+            return Ok("lens".into());
+        }
         // XP4 nodes are named by their device model, and its SPI controller
         // for the lens mount is the one named after the mount's SoC block.
         if let Some(mount) = &hardware.xp4_lens_mount {
@@ -1527,6 +1535,37 @@ pub fn dial_step(selection: &ResolvedSelection, name: &str) -> Result<Option<Dia
 #[cfg(test)]
 mod tests {
     use fujimod_catalog::reference::ReferenceCatalog;
+
+    #[test]
+    fn xt20_ring_covers_the_registered_prime() {
+        let catalog = ReferenceCatalog::bundled().unwrap();
+        let selection = catalog.resolve_firmware("xt20-211").unwrap();
+        let located = super::locate(&selection).unwrap();
+        let ring = located
+            .controls
+            .iter()
+            .find(|c| c.id == "aperture_ring")
+            .unwrap();
+        assert_eq!(ring.unavailable, None);
+        assert_eq!(ring.positions.len(), 21);
+        let mut stops: Vec<_> = ring
+            .input
+            .values()
+            .flatten()
+            .map(|wire| match &wire.kind {
+                super::WireKind::LensApertureRing { node, value } if node == "lens" => *value,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        stops.sort_unstable();
+        assert_eq!(
+            stops,
+            [
+                0, 17, 20, 22, 25, 28, 32, 35, 40, 45, 50, 56, 64, 71, 80, 90, 100, 110, 130, 140,
+                160
+            ]
+        );
+    }
 
     #[test]
     fn every_x_mount_body_resolves_its_aperture_ring_to_the_lens_node() {

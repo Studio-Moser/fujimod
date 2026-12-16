@@ -789,6 +789,16 @@ pub fn build_at_epoch(
         })
         .map(|port| Ok((port, lens::LensLink::new(port)?)))
         .collect::<Result<BTreeMap<u64, _>, String>>()?;
+    // The statistics engine follows the focus position the lens port's link
+    // carries, not the stabilizer's.
+    let lens_position = spec
+        .nodes
+        .iter()
+        .find_map(|n| match n.model {
+            Model::Lens { port, .. } => lens_links.get(&port),
+            _ => None,
+        })
+        .map(|link| link.position.clone());
     // The audio block's words are also a read-only PL330 source, so the movie
     // channel's DMALDP from 0xfff1b020 reads zeros instead of refusing.
     let audio_words = spec
@@ -899,6 +909,10 @@ pub fn build_at_epoch(
     let mut color_published = false;
     let mut tone_published = false;
     let mut ycbcr_published = false;
+    let ring_prime = spec
+        .nodes
+        .iter()
+        .any(|n| matches!(&n.model, Model::Lens {page,..} if lens::ring_prime(page)));
     for node in spec.nodes {
         if nodes.contains_key(&node.name) {
             return Err("Repeated X-Processor Pro node".into());
@@ -1337,6 +1351,9 @@ pub fn build_at_epoch(
                 exposure_reference,
             } => {
                 let mut model = statistics::Engine::new(base, irq, period_ticks)?;
+                if ring_prime {
+                    model.position = lens_position.clone();
+                }
                 if let Some(scene) = scene {
                     model = model.with_scene(scene);
                     if let Some((width, height, rgb, radiance)) = &zone_source {

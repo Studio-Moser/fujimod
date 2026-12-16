@@ -7,6 +7,7 @@
 //! takes the record `fujimod_settings::build` makes from the update's defaults.
 use fujimod_catalog_resolution::ResolvedConfiguration;
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::collections::BTreeMap;
 
 /// A NOR array's region unit, which `ProfileRecord::block` counts.
@@ -116,7 +117,71 @@ pub(crate) fn place_catalog_profile(
         nor[address..].copy_from_slice(&record.bytes);
         placed.push(json!({"built_at": address}));
     }
+    place_optics(resolved, nor)?;
     Ok((Value::Array(placed), built.header))
+}
+
+/// The registered lens and its factory calibration belong together. With
+/// erased correction flags or tone data, still development can fail even
+/// though the body identifies the lens and shows its aperture.
+fn place_optics(resolved: &ResolvedConfiguration, nor: &mut Vec<u8>) -> Result<(), String> {
+    let Some(inputs) = resolved.hardware_inputs() else {
+        return Ok(());
+    };
+    let Some(registration) = inputs
+        .lens
+        .as_ref()
+        .and_then(|lens| lens.registration.as_ref())
+    else {
+        return Ok(());
+    };
+    let asset = fujimod_catalog_configuration::bundled_asset(&registration.asset)
+        .ok_or_else(|| format!("no lens registration asset {}", registration.asset))?;
+    if format!("{:x}", sha2::Sha256::digest(asset)) != registration.sha256 {
+        return Err(format!("{} differs from its SHA-256", registration.asset));
+    }
+    place_regions(nor, &registration.regions, asset)?;
+
+    if let Some(calibration) = &inputs.flash_calibration {
+        for record in &calibration.records {
+            let data = crate::xpp::hex_bytes(&record.data, "flash calibration")?;
+            place_regions(nor, &[(record.flash, data.len() as u64)], &data)?;
+        }
+    }
+    Ok(())
+}
+
+/// Split a catalog asset in declaration order, filling only erased flash.
+fn place_regions(
+    nor: &mut Vec<u8>,
+    regions: &[(u64, u64)],
+    mut bytes: &[u8],
+) -> Result<(), String> {
+    for &(address, size) in regions {
+        let end = address
+            .checked_add(size)
+            .filter(|end| *end <= crate::firmware_file::MAX_BYTES)
+            .ok_or("optics record exceeds the supported flash image size")?
+            as usize;
+        let (region, tail) = bytes
+            .split_at_checked(size as usize)
+            .ok_or("short optics asset")?;
+        if nor.len() < end {
+            nor.resize(end, 0xff);
+        }
+        let target = &mut nor[address as usize..end];
+        if target.iter().any(|byte| *byte != 0xff) {
+            return Err(format!(
+                "optics record at {address:#x} overlaps written flash"
+            ));
+        }
+        target.copy_from_slice(region);
+        bytes = tail;
+    }
+    if !bytes.is_empty() {
+        return Err("extra bytes in optics asset".into());
+    }
+    Ok(())
 }
 
 /// Where one record's sealed copies lie: back to back from the start of its block.
@@ -179,6 +244,31 @@ fn place_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_lenses_have_aperture_labels_and_still_calibration() {
+        for id in ["xt20-211", "xt2-441"] {
+            let resolved = ResolvedConfiguration::bundled(id).unwrap();
+            let mut nor = Vec::new();
+            place_optics(&resolved, &mut nor).unwrap();
+            assert_eq!(&nor[0x3820004..0x3820008], &0xabc123f9u32.to_le_bytes());
+            assert_eq!(&nor[0x3322532..0x3322534], &170u16.to_le_bytes());
+            assert_eq!(&nor[0x3323a4c..0x3323a50], &[0; 4]);
+            assert_eq!(&nor[0x334c000..0x334c002], &0x800u16.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn lens_records_fill_their_erased_regions_in_order() {
+        let mut nor = vec![0u8; 4];
+        super::place_regions(&mut nor, &[(8, 2), (5, 1)], &[1, 2, 3]).unwrap();
+        assert_eq!(nor, [0, 0, 0, 0, 0xff, 3, 0xff, 0xff, 1, 2]);
+        assert!(place_regions(&mut nor, &[(u64::MAX, 2)], &[0, 1]).is_err());
+        assert!(place_regions(&mut nor, &[(0, 1)], &[1, 2]).is_err());
+        // Written flash is not overwritten, and the sizes must match the bytes.
+        assert!(super::place_regions(&mut nor, &[(0, 1)], &[9]).is_err());
+        assert!(super::place_regions(&mut nor, &[(20, 2)], &[9]).is_err());
+    }
 
     fn record(size: u64, parity: u64) -> Journal {
         Journal {

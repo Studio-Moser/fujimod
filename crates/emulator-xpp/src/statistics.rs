@@ -128,6 +128,7 @@ pub const LIGHT_UNIT: u32 = 1000;
 /// Largest scene-light factor the input accepts (1000).
 const LIGHT_MAX: f64 = 1000.;
 pub struct Engine {
+    pub(crate) position: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
     base: u64,
     irq: u32,
     period: u64,
@@ -144,10 +145,62 @@ pub struct Engine {
     buffers: Vec<Buffer>,
     state: State,
 }
-/// What a declared picture contributes to the buffers, computed once when it
-/// is declared: the mean radiance of every zone, the centre window's mean,
-/// the wall reference and the luma histogram.
+/// The synthetic contrast detector has seven rows of seven cells.
+const AF_CELLS: usize = 7 * 7;
+
+struct FocusGrid {
+    bands: Vec<Vec<f64>>,
+    light: [f64; AF_CELLS],
+}
+
+impl FocusGrid {
+    fn measure(scene: &ZoneScene) -> Self {
+        let width = scene.width as usize;
+        let height = scene.height as usize;
+        let levels: Vec<_> = scene
+            .rgb
+            .chunks_exact(3)
+            .map(|p| f64::from(luma([p[0], p[1], p[2]])))
+            .collect();
+        let mut bands = fujimod_emulator_imaging::focus::contrast_grid(
+            &levels,
+            width,
+            height,
+            7,
+            7,
+            &[1, 2, 3, 4],
+            0.,
+        );
+        let mut light = [0.; AF_CELLS];
+        let mut counts = [0.; AF_CELLS];
+        for (i, level) in levels.iter().enumerate() {
+            let cell = (i / width * 7 / height) * 7 + i % width * 7 / width;
+            light[cell] += level;
+            counts[cell] += 1.;
+        }
+        for i in 0..AF_CELLS {
+            if counts[i] > 0. {
+                light[i] /= counts[i];
+                for band in &mut bands {
+                    band[i] /= counts[i];
+                }
+            }
+        }
+        Self { bands, light }
+    }
+
+    // Approximate contrast loss away from the subject plane. The firmware
+    // searches these measurements and decides whether a peak is usable.
+    fn response(&self, position: u16, target: f64) -> [[u32; AF_CELLS]; 4] {
+        let offset = (f64::from(position) - target) / 180.;
+        let gain = 131072. / (1. + offset * offset);
+        std::array::from_fn(|band| std::array::from_fn(|i| (self.bands[band][i] * gain) as u32))
+    }
+}
+
+/// Measurements cached once per picture, before lens movement.
 struct Picture {
+    focus: FocusGrid,
     sums: [u32; 3],
     zones: Vec<[f64; 3]>,
     centre: [f64; 3],
@@ -175,6 +228,7 @@ impl Picture {
             zones,
             centre,
             histogram: histogram(scene),
+            focus: FocusGrid::measure(scene),
         }
     }
 }
@@ -186,23 +240,24 @@ struct Buffer {
     words: Vec<u32>,
     light: Vec<u32>,
 }
-/// The integration value another device publishes ([`UNPUBLISHED`] until the
-/// firmware wrote it) and the value at which the declared zone sums hold: the
-/// sums scale by value / reference, as a sensor's signal scales with its
-/// integration time.
+/// The register code shared by metering and live view, and the code at
+/// which the declared scene was measured.
 pub struct Exposure {
     pub value: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub reference: u32,
 }
 impl Exposure {
-    /// The published scale (1 while the value is not yet published). A
-    /// written 0 is the shortest integration, which X-T20 2.11 reaches on a
-    /// bright scene, not an unset value.
+    /// Model reciprocal gain relative to the reference. The firmware's
+    /// equal-stop steps form a geometric series in (4096 - code). Zero
+    /// is unity sensor gain, so a bright scene still produces signal.
     pub fn factor(&self) -> f64 {
-        match self.value.load(std::sync::atomic::Ordering::Relaxed) {
-            UNPUBLISHED => 1.,
-            value => f64::from(value) / f64::from(self.reference),
+        let code = self.value.load(std::sync::atomic::Ordering::Relaxed);
+        if code == UNPUBLISHED {
+            return 1.;
         }
+        // Only the twelve-bit range has a defined positive denominator.
+        let distance = |v: u32| f64::from(4096 - v.min(4095));
+        distance(self.reference) / distance(code)
     }
 }
 /// The integration value before the firmware wrote both of its bytes.
@@ -336,6 +391,7 @@ impl Engine {
             scene: None,
             picture: None,
             board: None,
+            position: None,
             board_picture: std::sync::Mutex::new(None),
             exposure: None,
             light: None,
@@ -524,6 +580,36 @@ impl Engine {
         };
         let picture = self.picture.as_ref().or(board.as_ref().map(|(p, _)| &**p));
         let factor = self.scene_factor() * board.as_ref().map_or(1., |(_, luminance)| *luminance);
+        if let (Some(pos), Some(p)) = (&self.position, picture) {
+            let travel = f64::from(crate::lens::TRAVEL);
+            let target = fujimod_emulator_imaging::frame::focus_of(cx)
+                .map_or(travel / 2., |q| q.position(0., travel));
+            let bands = p
+                .focus
+                .response(pos.load(std::sync::atomic::Ordering::Relaxed), target);
+            // Four planes and two interleaved samples of the same bands per cell.
+            let planar: Vec<_> = bands
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut paired = Vec::with_capacity(AF_CELLS * 32);
+            for i in 0..AF_CELLS {
+                for band in bands.iter().cycle().take(8) {
+                    paired.extend_from_slice(&band[i].to_le_bytes());
+                }
+            }
+            let levels: Vec<_> = p
+                .focus
+                .light
+                .iter()
+                .flat_map(|v| ((*v * 1048576.) as u32).to_le_bytes())
+                .collect();
+            self.write_scene_output(cx, 0x1b8, &planar);
+            self.write_scene_output(cx, 0x1c0, &paired);
+            self.write_scene_output(cx, 0x1c4, &levels);
+            self.write_scene_output(cx, 0x1c8, &[0; AF_CELLS * 4]);
+        }
         let scaled = |value: f64| (value * factor).round().clamp(0., f64::from(u32::MAX)) as u32;
         let values = if let Some(picture) = picture {
             let mut values = vec![[0u32; 3]; ZONES];
@@ -861,6 +947,20 @@ mod tests {
     }
 
     #[test]
+    fn focus_response_needs_texture_and_peaks_at_the_subject() {
+        let grey = FocusGrid::measure(&zone_scene(vec![120; 16 * 16 * 3]));
+        assert_eq!(grey.response(500, 500.), [[0; AF_CELLS]; 4]);
+        let edge = FocusGrid::measure(&zone_scene(picture(16, 16, |x, _| {
+            if x < 8 { [0; 3] } else { [255; 3] }
+        })));
+        let near = edge.response(500, 500.);
+        let far = edge.response(1500, 500.);
+        assert!(near[0][24] > far[0][24]);
+        assert_eq!(near[0][0], 0);
+        assert_eq!(near, edge.response(1500, 1500.));
+    }
+
+    #[test]
     fn a_picture_at_the_wall_radiance_reproduces_the_declared_wall_buffers() {
         let mut stats = Engine::new(BASE, 106, 1000)
             .unwrap()
@@ -1059,7 +1159,7 @@ mod tests {
         }
         // The scales move the zone sums but not the reference planes.
         stats.set_scene_light(0.5).unwrap();
-        integration.store(2 * 1566, Ordering::Relaxed);
+        integration.store(2831, Ordering::Relaxed);
         advance(&mut stats, &mut h, 2000);
         for c in 0..3 {
             for cell in 0..64 {
@@ -1172,7 +1272,28 @@ mod tests {
     }
 
     #[test]
-    fn a_published_integration_value_scales_the_zone_sums() {
+    fn equal_steps_in_stops_have_equal_gain_ratios() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let exposure = Exposure {
+            reference: 3207,
+            value: std::sync::Arc::new(AtomicU32::new(3207)),
+        };
+        assert_eq!(exposure.factor(), 1.);
+        let mut previous: Option<f64> = None;
+        for code in [591, 1023, 1421, 1767] {
+            exposure.value.store(code, Ordering::Relaxed);
+            let gain = exposure.factor();
+            if let Some(last) = previous {
+                assert!(((gain / last).log2() - 0.2).abs() < 0.015);
+            }
+            previous = Some(gain);
+        }
+        exposure.value.store(u16::MAX.into(), Ordering::Relaxed);
+        assert!(exposure.factor().is_finite());
+    }
+
+    #[test]
+    fn a_published_gain_code_scales_the_zone_sums() {
         use std::sync::atomic::{AtomicU32, Ordering};
         let value = std::sync::Arc::new(AtomicU32::new(UNPUBLISHED));
         let frame = |value: &std::sync::Arc<AtomicU32>| {
@@ -1195,12 +1316,11 @@ mod tests {
         };
         // Not yet published: the declared sums.
         assert_eq!(frame(&value), [1000, 2000, 300]);
-        value.store(2 * 1566, Ordering::Relaxed);
+        value.store(2831, Ordering::Relaxed);
         assert_eq!(frame(&value), [2000, 4000, 600]);
-        // A written 0 is the shortest integration: no light, not the
-        // declared sums (X-T20 2.11 writes it on a bright scene).
+        // Minimum gain still meters light.
         value.store(0, Ordering::Relaxed);
-        assert_eq!(frame(&value), [0, 0, 0]);
+        assert_eq!(frame(&value), [618, 1235, 185]);
         assert!(
             Engine::new(BASE, 106, 1000)
                 .unwrap()
@@ -1406,7 +1526,7 @@ mod tests {
         assert_eq!(words(&h, 0x5690), [5, 20, 15, 40]);
         // The published exposure scales them as it scales the zone sums, in the
         // half programmed for this frame.
-        integration.store(2 * 1566, Ordering::Relaxed);
+        integration.store(2831, Ordering::Relaxed);
         write(&mut stats, &mut h, BASE + 0x1d0, 0x2000);
         advance(&mut stats, &mut h, 3000);
         assert_eq!(words(&h, 0x2000), [10, 20, 30, 40]);

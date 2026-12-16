@@ -2080,6 +2080,10 @@ impl FirmwareControlIds {
             return Err("generated input document does not retain every scanner row".into());
         }
         for (control_id, binding) in physical.bindings() {
+            // An aperture-ring position reads the mounted lens, not a firmware input.
+            if matches!(binding, InputBinding::LensApertureRing { .. }) {
+                continue;
+            }
             self.input(&control_id, binding)?;
         }
         for (connection_id, interface) in &self.interfaces {

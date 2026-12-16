@@ -6,7 +6,7 @@
       "kind": "grid",
       "className": "g2",
       "children": [
-        { "kind": "control", "id": "drive_dial", "variant": "dial", "caption": "DRIVE" },
+        { "kind": "control", "id": "aperture_ring", "variant": "dial", "caption": "APERTURE" },
         { "kind": "control", "id": "shutter_speed_dial", "variant": "dial", "caption": "SPEED" },
         {
           "kind": "control",
@@ -14,6 +14,7 @@
           "variant": "dial",
           "caption": "EV"
         },
+        { "kind": "control", "id": "drive_dial", "variant": "dial", "caption": "DRIVE" },
         { "kind": "control", "id": "shutter_button", "variant": "shutter", "caption": "SHUTTER" },
         {
           "kind": "control",
