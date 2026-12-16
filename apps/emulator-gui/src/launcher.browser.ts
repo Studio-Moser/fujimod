@@ -61,6 +61,43 @@ try {
   const screenshot = new URL('launcher@2x.png', output);
   await page.screenshot({ path: screenshot.pathname });
   console.log(`launcher screenshot: ${screenshot.pathname}`);
+
+  // Exercise the native shell across the web layout break point without firmware.
+  await page.setViewportSize({ width: 720, height: 420 });
+  await page.locator('.launcher button').last().scrollIntoViewIfNeeded();
+  assert.ok(
+    await page
+      .locator('.launcher button')
+      .last()
+      .evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight),
+  );
+  await page.evaluate(() => {
+    document.querySelector('.launcher')!.remove();
+    document.querySelector('#workspace')!.classList.remove('idle');
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    panel.hidden = false;
+    panel.appendChild(document.createElement('div')).style.height = '1000px';
+  });
+  for (const width of [1200, 821, 820, 720, 900]) {
+    await page.setViewportSize({ width, height: 420 });
+    assert.ok(
+      await page.evaluate(() => {
+        const panel = document.querySelector<HTMLElement>('#panel')!;
+        const lcd = document.querySelector<HTMLCanvasElement>('#lcd-source')!;
+        const rect = lcd.getBoundingClientRect();
+        panel.scrollTop = 100;
+        return (
+          panel.scrollTop === 100 &&
+          panel.getBoundingClientRect().right === innerWidth &&
+          rect.right === panel.getBoundingClientRect().left &&
+          rect.height === innerHeight - 28 &&
+          getComputedStyle(lcd).objectFit === 'contain'
+        );
+      }),
+      'Desktop layout at ' + width,
+    );
+  }
+  assert.deepEqual(errors, []);
 } finally {
   await browser.close();
 }

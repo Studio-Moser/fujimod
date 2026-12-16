@@ -314,6 +314,7 @@ export default function App() {
         selectFile={() => {}}
         toolbar={
           <ViewportControls
+            nativeFullscreen
             active={state().toolbarVisible}
             title={model()}
             speed={state().speed}

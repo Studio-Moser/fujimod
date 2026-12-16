@@ -9,7 +9,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-function mount() {
+function mount(nativeFullscreen = false) {
   const [state, setState] = createStore({
     active: true,
     modEnabled: true,
@@ -38,6 +38,7 @@ function mount() {
     () => (
       <ViewportControls
         active={state.active}
+        nativeFullscreen={nativeFullscreen}
         title="Camera"
         webcamSupported={state.webcamSupported}
         webcamBusy={state.webcamBusy}
@@ -82,6 +83,12 @@ function mount() {
     click,
   };
 }
+
+test('native windows leave full screen to the window controls', () => {
+  const { host } = mount(true);
+  expect(host.querySelector('#viewer-tools')).not.toBeNull();
+  expect(host.querySelector('#fullscreen-toggle')).toBeNull();
+});
 
 test('the speed reading updates and the speed-limit button names its current setting', () => {
   const [state, setState] = createStore({ speed: 1.42, realTime: false });

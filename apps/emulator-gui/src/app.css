@@ -30,23 +30,61 @@ select {
 p {
   margin: 0;
 }
-.stage {
-  height: 100vh;
+/* Desktop windows keep the panel beside the LCD even below the web breakpoint. */
+.window .stage {
+  height: 100%;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
   margin: 0;
   border: 0;
   border-radius: 0;
+  overflow: hidden;
+}
+.window .stage:not(.idle) {
   grid-template-columns: minmax(0, 1fr) 360px;
 }
-.stage:not(.idle) {
-  height: 100vh;
-  min-height: 0;
-}
-.stage .viewer {
-  height: 100vh;
+.window .stage .viewer {
+  position: relative;
+  height: 100%;
   min-height: 0;
   background: #000;
 }
-.window .stage:not(.idle, :fullscreen, .stage-fullscreen) #lcd-source.flat {
+.window .stage.idle .viewer {
+  box-sizing: border-box;
+  aspect-ratio: auto;
+  padding: 0;
+  overflow-y: auto;
+  justify-content: start;
+}
+.window .stage:not(.idle) .panel {
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  border-top: 0;
+}
+.window .viewport-bar {
+  position: absolute;
+  white-space: nowrap;
+}
+@media (max-width: 900px) {
+  .window .viewport-bar {
+    padding-left: 6px;
+  }
+  .window .viewport-bar button {
+    padding: 0 6px;
+  }
+  .window #camera-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-right: 6px;
+  }
+  .window #camera-speed {
+    margin-right: 6px;
+  }
+}
+.window .stage:not(.idle) #lcd-source.flat {
+  position: absolute;
   inset: 0 0 28px;
   width: 100%;
   height: calc(100% - 28px);
@@ -54,7 +92,7 @@ p {
   object-fit: contain;
 }
 /* At actual size the display is as big as the camera's own screen, centred above the bar. */
-.window.actual-size .stage:not(.idle, :fullscreen, .stage-fullscreen) #lcd-source.flat {
+.window.actual-size .stage:not(.idle) #lcd-source.flat {
   margin: auto;
   width: min(var(--screen-actual-width), 100%);
   height: min(var(--screen-actual-height), calc(100% - 28px));
@@ -63,7 +101,7 @@ p {
   display: grid;
   align-content: center;
   gap: 18px;
-  min-height: 520px;
+  flex: none;
   width: min(360px, 100%);
   box-sizing: border-box;
   margin: auto;

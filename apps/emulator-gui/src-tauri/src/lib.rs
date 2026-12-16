@@ -904,18 +904,6 @@ fn points_per_inch(window: tauri::WebviewWindow) -> Option<f64> {
 #[cfg(target_os = "macos")]
 mod window_shape;
 
-/// Width of the controls panel beside the camera screen, in points.
-const PANEL: f64 = 360.0;
-/// Width over height of the camera screen.
-const SCREEN: f64 = 3.0 / 2.0;
-/// Height of the status bar under the camera screen, in points.
-const BAR: f64 = 28.0;
-
-/// Content width of the camera window for a content height.
-fn window_width(height: f64) -> f64 {
-    (height - BAR) * SCREEN + PANEL
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let startup = window_launch()?;
@@ -936,12 +924,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("Fujimod Emulator")
-            .inner_size(window_width(920.0), 920.0)
-            .min_inner_size(window_width(640.0), 640.0)
+            // Start at the LCD's 720 × 480 plus the control panel and status bar.
+            .inner_size(1080.0, 508.0)
+            .min_inner_size(720.0, 420.0)
+            .center()
+            // Match the page while WebKit catches up with live resizing.
+            .background_color(tauri::window::Color(11, 11, 12, 255))
             .visible(false)
             .build()?;
-            #[cfg(target_os = "macos")]
-            window_shape::constrain(window.ns_window()?)?;
             window.show()?;
             Ok(())
         })

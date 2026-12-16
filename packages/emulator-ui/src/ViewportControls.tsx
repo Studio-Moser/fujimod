@@ -8,6 +8,8 @@ import './viewport-controls.css';
 export function ViewportControls(props: {
   active: boolean;
   title: string;
+  /** The desktop window already provides a full-screen control. */
+  nativeFullscreen?: boolean;
   speed?: number;
   webcamSupported?: boolean;
   webcamActive?: boolean;
@@ -236,7 +238,7 @@ export function ViewportControls(props: {
           <Icon name="download" size={16} />
         </button>
       </Show>
-      <Show when={props.active}>
+      <Show when={props.active && !props.nativeFullscreen}>
         <button
           type="button"
           id="fullscreen-toggle"
