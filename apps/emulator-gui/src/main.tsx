@@ -44,6 +44,17 @@ if ('__TAURI_INTERNALS__' in window) {
 
 try {
   render(() => <App />, document.getElementById('root')!);
+  // Edit Controls appears after the camera is ready. Fit once, then allow manual resizing.
+  if ('__TAURI_INTERNALS__' in window) {
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry?.contentRect.height || !entry.target.querySelector('.edit-controls')) return;
+      observer.disconnect();
+      const panel = document.getElementById('panel')!;
+      const overflow = panel.scrollHeight - panel.clientHeight;
+      if (overflow > 0) void invoke('fit_sidebar', { overflow }).catch(console.warn);
+    });
+    observer.observe(document.getElementById('controls')!);
+  }
 } catch (error) {
   showFatal(error);
 }
