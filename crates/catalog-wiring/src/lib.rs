@@ -1413,7 +1413,10 @@ pub fn analog_key(selection: &ResolvedSelection, name: &str) -> Result<Option<An
         .filter(|(key, _)| !key.eq_ignore_ascii_case(name))
         .flat_map(|(_, wires)| wires)
         .flat_map(|wire| wire.kind.analog_terms())
-        .filter(|(other, _)| other == channel)
+        // Another key's self-active band only counts while that key is held.
+        .filter(|(other, interval)| {
+            other == channel && !matches!(interval.condition(), Some(AdcCondition::SelfActive))
+        })
         .map(|(_, interval)| interval.clone())
         .collect();
     Ok(Some(AnalogKey {
@@ -1747,6 +1750,18 @@ mod tests {
         // Keys of an ordinary ladder have no shifts.
         let up = super::analog_key(&selection, "UP").unwrap().unwrap();
         assert!(up.shifted.is_empty());
+        // A held key's self-active band is not a level that presses it, so
+        // the lever's positions are not hidden behind it.
+        for name in ["RL_AUTO", "RL_MANUAL"] {
+            let lever = super::analog_key(&selection, name).unwrap().unwrap();
+            assert!(
+                lever.others.iter().all(|interval| !matches!(
+                    interval.condition(),
+                    Some(fujimod_catalog_controls::AdcCondition::SelfActive)
+                )),
+                "{name}"
+            );
+        }
     }
 
     #[test]

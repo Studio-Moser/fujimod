@@ -7,7 +7,7 @@
 //! composed so every combination of their poses has one concrete realization.
 use std::collections::{BTreeMap, BTreeSet};
 
-use fujimod_catalog_controls::AdcInterval;
+use fujimod_catalog_controls::{AdcCondition, AdcInterval};
 use fujimod_catalog_wiring::{ConjunctionTerm, LocatedControl, ScannerRecord, WireKind};
 use fujimod_emulator_devices::parts::{
     pins::Pin,
@@ -240,7 +240,12 @@ fn wire_term(
             expected_result,
         } => {
             let mut mask = Mask::default();
-            for interval in intervals {
+            // A self-active band is what the firmware still accepts once the
+            // key is held, not a level that presses it.
+            for interval in intervals
+                .iter()
+                .filter(|interval| !matches!(interval.condition(), Some(AdcCondition::SelfActive)))
+            {
                 mask = mask.union(&interval_mask(interval, calibration, analog_levels)?);
             }
             match expected_result {

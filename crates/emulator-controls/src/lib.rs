@@ -545,10 +545,17 @@ pub fn adc_levels_from(
         .difference(&others)
         .level(limit, limit)
         .ok_or("the key's ADC band lies inside another input's band")?;
-    let released = mask::Mask::full(levels)
+    let released = match mask::Mask::full(levels)
         .difference(&band.union(&others))
         .level(limit - 1, limit)
-        .ok_or("every ADC level reads as an input")?;
+    {
+        Some(level) => level,
+        // A lever's positions cover every level, so letting go of one leaves
+        // the lever where it is.
+        None => current
+            .map(u64::from)
+            .ok_or("every ADC level reads as an input")?,
+    };
     Ok((sample(pressed)?, sample(released)?))
 }
 
@@ -801,6 +808,24 @@ mod tests {
             shifted: Vec::new(),
         };
         assert_eq!(super::adc_levels(&key, None), Ok((349, 1023)));
+    }
+
+    #[test]
+    fn letting_go_of_a_lever_position_leaves_the_lever_there() {
+        // The two positions of the lever cover every level between them.
+        let key = fujimod_catalog_wiring::AnalogKey {
+            channel: 4,
+            band: literal(512, 1023),
+            also: Vec::new(),
+            others: vec![literal(0, 511)],
+            calibration: None,
+            analog_levels: 1024,
+            shifted: Vec::new(),
+        };
+        let (down, up) = super::adc_levels_from(&key, None, Some(700)).unwrap();
+        assert!((512..=1023).contains(&down), "{down}");
+        assert_eq!(up, 700);
+        assert!(super::adc_levels_from(&key, None, None).is_err());
     }
 
     #[test]
