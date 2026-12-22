@@ -247,14 +247,15 @@ mod tests {
 
     #[test]
     fn registered_lenses_have_aperture_labels_and_still_calibration() {
-        for id in ["xt20-211", "xt2-441"] {
+        // Each body's tone curve lies where its firmware reads it.
+        for (id, tone) in [("xt20-211", 0x334c000), ("xt2-441", 0x3554a00)] {
             let resolved = ResolvedConfiguration::bundled(id).unwrap();
             let mut nor = Vec::new();
             place_optics(&resolved, &mut nor).unwrap();
             assert_eq!(&nor[0x3820004..0x3820008], &0xabc123f9u32.to_le_bytes());
             assert_eq!(&nor[0x3322532..0x3322534], &170u16.to_le_bytes());
             assert_eq!(&nor[0x3323a4c..0x3323a50], &[0; 4]);
-            assert_eq!(&nor[0x334c000..0x334c002], &0x800u16.to_le_bytes());
+            assert_eq!(&nor[tone..tone + 2], &0x800u16.to_le_bytes());
         }
     }
 
