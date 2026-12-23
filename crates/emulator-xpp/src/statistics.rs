@@ -159,8 +159,10 @@ impl FocusGrid {
         let height = scene.height as usize;
         let levels: Vec<_> = scene
             .rgb
-            .chunks_exact(3)
-            .map(|p| f64::from(luma([p[0], p[1], p[2]])))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&p| f64::from(luma(p)))
             .collect();
         let mut bands = fujimod_emulator_imaging::focus::contrast_grid(
             &levels,

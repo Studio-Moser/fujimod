@@ -580,17 +580,16 @@ impl Device for LensPort {
             self.line.released = true;
             self.set_ready(cx, true);
         }
-        if let Some(end) = self.line.drive_until {
-            if ring_prime(&self.profile.page)
-                && now < end
-                && self.line.focus != self.line.focus_target
-            {
-                let fraction = now.saturating_sub(self.line.focus_start) as f64
-                    / (end - self.line.focus_start) as f64;
-                self.line.focus = (f64::from(self.line.focus_from) * (1. - fraction)
-                    + f64::from(self.line.focus_target) * fraction)
-                    .round() as u16;
-            }
+        if let Some(end) = self.line.drive_until
+            && ring_prime(&self.profile.page)
+            && now < end
+            && self.line.focus != self.line.focus_target
+        {
+            let fraction = now.saturating_sub(self.line.focus_start) as f64
+                / (end - self.line.focus_start) as f64;
+            self.line.focus = (f64::from(self.line.focus_from) * (1. - fraction)
+                + f64::from(self.line.focus_target) * fraction)
+                .round() as u16;
         }
         if self.line.drive_until.is_some_and(|at| now >= at) {
             self.line.iris = self.line.iris_target;
